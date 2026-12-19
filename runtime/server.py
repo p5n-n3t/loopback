@@ -94,7 +94,10 @@ def _trace_return(tool, result):
     if tool == "execute" and isinstance(result, dict):
         code = result.get("returncode")
         stage = "timed_out" if result.get("timed_out") else "completed" if code == 0 else "nonzero_exit" if isinstance(code, int) else "handler_completed"
-        _trace_stage(stage, returncode=code, duration_ms=result.get("duration_ms", 0))
+        detail = {"returncode": code, "duration_ms": result.get("duration_ms", 0)}
+        if stage == "nonzero_exit" and result.get("sandbox") == "landlock" and "no new privileges" in str(result.get("stderr") or "").lower():
+            detail["error_type"] = "command_reported_no_new_privileges"
+        _trace_stage(stage, **detail)
     else:
         _trace_stage("handler_completed")
 
