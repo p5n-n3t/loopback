@@ -430,6 +430,47 @@ def http(url: str, *, method: str = "GET", body: bytes | None = None, headers: d
         return 0, {}, str(exc).encode()
 
 
+def public_oauth_checks(host: str) -> list[dict[str, Any]]:
+    """Check public OAuth routing without credentials or following redirects."""
+    base = f"https://{host}"
+    resource = {"resource": base + "/mcp", "authorization_servers": [base]}
+    auth = {"issuer": base, "authorization_endpoint": base + "/oauth/authorize",
+            "token_endpoint": base + "/oauth/token", "revocation_endpoint": base + "/oauth/revoke"}
+    checks = []
+    for route, expected in (
+        ("/mcp", None),
+        ("/.well-known/oauth-protected-resource", resource),
+        ("/.well-known/oauth-protected-resource/mcp", resource),
+        ("/.well-known/oauth-authorization-server", auth),
+        ("/.well-known/openid-configuration", auth),
+    ):
+        status, headers, body = http(base + route, timeout=5, follow=False)
+        if expected is None:
+            challenge = next((v for k, v in headers.items() if k.lower() == "www-authenticate"), "")
+            ok = status == 401 and f'{base}/.well-known/oauth-protected-resource/mcp' in challenge
+            detail = f"HTTP {status}; public OAuth challenge " + ("valid" if ok else "missing or invalid")
+        else:
+            try:
+                data = json.loads(body)
+            except (ValueError, UnicodeError):
+                data = None
+            mismatches = [key for key, value in expected.items()
+                          if not isinstance(data, dict) or data.get(key) != value]
+            ok = status == 200 and not mismatches
+            detail = f"HTTP {status}" + (f"; invalid metadata: {', '.join(mismatches)}" if mismatches else "")
+        checks.append({"route": route, "ok": ok, "detail": detail})
+    return checks
+
+
+def report_public_oauth(report: Report, host: str) -> None:
+    checks = public_oauth_checks(host)
+    failed = [f"{item['route']}: {item['detail']}" for item in checks if not item["ok"]]
+    report.step(f"public OAuth discovery https://{host}", not failed,
+                "; ".join(failed) or "MCP challenge and discovery verified (client authentication not tested)",
+                level="warning", fix="Check tunnel routes, public hostname/issuer and upstream Access policy; "
+                "then reconnect the MCP client if needed")
+
+
 def healthz(port: int, timeout: float = 3) -> dict[str, Any] | None:
     status, _, body = http(f"http://127.0.0.1:{port}/healthz", timeout=timeout)
     if status != 200:
@@ -1388,6 +1429,7 @@ def install_stage2(args: argparse.Namespace) -> int:
         status, _, _ = http(f"https://{host}/healthz", timeout=10)
         report.step(f"public health https://{host}", status == 200, f"HTTP {status}", level="warning",
                     fix="DNS/tunnel can take a minute; check the dashboard (Ingress)")
+        report_public_oauth(report, host)
     code = ctx.auth.create_enrollment(600)
     url = f"http://127.0.0.1:{port}/admin/enroll#code={code}"
     report.set("enrollment_url", f"http://127.0.0.1:{port}/admin/enroll#code=[REDACTED]")
@@ -1487,6 +1529,7 @@ def post_upgrade_checks(cfg: Path, new_version: str, report: Report, timeout: fl
     for host in res.get("public_hosts") or []:
         st, _, _ = http(f"https://{host}/healthz", timeout=10)
         report.step(f"public health https://{host}", st == 200, f"HTTP {st}", level="warning")
+        report_public_oauth(report, host)
     return failures
 
 
