@@ -65,6 +65,43 @@ loopback restart
 and that the tunnel named in `config.json` is actually running.
 `loopback logs --file cloudflared` tails its log.
 
+## Reusing a tunnel after reinstall or OS migration
+
+Preserve the existing Cloudflare tunnel credentials and YAML separately from the
+Loopback state backup. The public hostname must still point to that tunnel in
+Cloudflare DNS. Do not create a replacement tunnel just because the gateway has
+been reinstalled. After restoring the YAML and credentials, validate the YAML
+with `cloudflared tunnel --config /path/to/cloudflared.yml ingress validate`.
+Stop only the foreground connector you are replacing, then import the YAML and
+let Loopback manage the connector:
+
+```bash
+loopback up --cloudflare-config "$HOME/.cloudflared/loopback.yml" --host loopback.example.com
+```
+
+For an intentionally MCP-only public hostname (dashboard remains local), the
+ingress rule must include health and OAuth paths, not just `/mcp`:
+
+```yaml
+ingress:
+  - hostname: loopback.example.com
+    path: ^/(healthz|mcp(/.*)?|[.]well-known/oauth-protected-resource(/mcp)?|[.]well-known/oauth-authorization-server|[.]well-known/openid-configuration|oauth/(authorize|token|revoke|register))$
+    service: http://127.0.0.1:2026
+  - service: http_status:404
+```
+
+Use the actual configured port and preserve any unrelated ingress rules in a
+shared tunnel. The example deliberately excludes dashboard and admin API routes.
+Do not disable Loopback OAuth or expose private credentials.
+
+A healthy connector or HTTP 200 from `/healthz` is not sufficient to establish
+MCP readiness. An unauthenticated public request to `/mcp` should challenge
+with HTTP 401 and the public HTTPS resource metadata URL. The four discovery
+documents should return JSON with the public HTTPS issuer/resource, not a
+loopback address. Install and upgrade reports check these separately. They do
+not certify that a particular MCP client's OAuth grant is still valid; after an
+OS migration, reauthorize the client if necessary.
+
 ## Fleet classification
 
 A target reached only through a Cloudflare-fronted hostname is classified
