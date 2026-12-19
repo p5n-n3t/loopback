@@ -155,5 +155,51 @@ class InstallerTests(unittest.TestCase):
         self.assertIn('Loopback MCP control plane', out.getvalue())
 
 
+
+class PublicOAuthReadinessTests(unittest.TestCase):
+    host = "loopback.example.com"
+
+    def responses(self, route, *, missing=None, wrong_issuer=False):
+        base = "https://" + self.host
+        if route == missing:
+            return 404, {}, b"not found"
+        if route == "/mcp":
+            return 401, {"WWW-Authenticate": f'Bearer resource_metadata="{base}/.well-known/oauth-protected-resource/mcp"'}, b""
+        if route.startswith("/.well-known/oauth-protected-resource"):
+            data = {"resource": base + "/mcp", "authorization_servers": [base]}
+        else:
+            data = {"issuer": "http://127.0.0.1:2026" if wrong_issuer else base,
+                    "authorization_endpoint": base + "/oauth/authorize",
+                    "token_endpoint": base + "/oauth/token",
+                    "revocation_endpoint": base + "/oauth/revoke"}
+        return 200, {}, json.dumps(data).encode()
+
+    def run_checks(self, **options):
+        base = "https://" + self.host
+        def request(url, **kwargs):
+            self.assertTrue(url.startswith(base + "/"))
+            self.assertFalse(kwargs["follow"])
+            self.assertNotIn("headers", kwargs)
+            return self.responses(url[len(base):], **options)
+        with mock.patch.object(cli, "http", side_effect=request):
+            return cli.public_oauth_checks(self.host)
+
+    def test_public_discovery_complete(self):
+        results = self.run_checks()
+        self.assertEqual(len(results), 5)
+        self.assertTrue(all(item["ok"] for item in results))
+
+    def test_mcp_reachable_but_discovery_blocked(self):
+        missing = "/.well-known/oauth-protected-resource/mcp"
+        results = self.run_checks(missing=missing)
+        self.assertTrue(results[0]["ok"])
+        self.assertEqual([item["route"] for item in results if not item["ok"]], [missing])
+
+    def test_wrong_public_issuer_is_not_healthy(self):
+        results = self.run_checks(wrong_issuer=True)
+        self.assertEqual([item["route"] for item in results if not item["ok"]],
+                         ["/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"])
+
+
 if __name__ == '__main__':
     unittest.main()
