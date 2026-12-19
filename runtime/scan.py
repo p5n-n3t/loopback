@@ -187,7 +187,10 @@ class TailscaleProvider:
             if not isinstance(peer, dict):
                 continue
             dns = str(peer.get("DNSName") or "").rstrip(".") or None
-            name = str(peer.get("HostName") or (dns.split(".")[0] if dns else key))[:80]
+            hostname = str(peer.get("HostName") or "").strip()
+            if not hostname or hostname.lower().rstrip(".") in {"localhost", "localhost.localdomain"}:
+                hostname = dns.split(".")[0] if dns else hostname or str(key)
+            name = hostname[:80]
             ips = [str(a) for a in peer.get("TailscaleIPs") or [] if isinstance(a, str)]
             endpoint = dns or (ips[0] if ips else None)
             # A tailnet name is a candidate SSH route only. It is used when the operator selects the host,

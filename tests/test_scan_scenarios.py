@@ -150,6 +150,17 @@ class ScenarioBase(unittest.TestCase):
 
 # ------------------------------------------------------------------------------ S0-S2 listing
 class ListingScenarios(ScenarioBase):
+    def test_generic_tailscale_hostname_uses_magicdns_label(self):
+        self.runner.set_tailscale({"BackendState": "Running", "Peer": {
+            "peer-a": {"HostName": "localhost", "DNSName": "iphone.example.ts.net.", "Online": True},
+            "peer-b": {"HostName": "localhost.localdomain", "DNSName": "ipad.example.ts.net.", "Online": False},
+        }})
+        snap = self.scanner([scan.TailscaleProvider()]).list_hosts()
+        names = self.by_name(snap)
+        self.assertIn("iphone", names)
+        self.assertIn("ipad", names)
+        self.assertNotIn("localhost", names)
+
     def test_D01_fresh_machine_no_provider_no_ssh_config(self):
         providers = [scan.TailscaleProvider(), scan.MeshProvider(detector=lambda e: {"state": "missing_binary"}),
                      scan.SshConfigProvider()]
