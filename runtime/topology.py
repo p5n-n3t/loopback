@@ -594,6 +594,39 @@ class TopologyBuilder:
                           **self._status(stored or None, disabled=not bool(n.get("enabled", True))),
                           "detail": {"via": via}})
 
+        # Unmanaged candidates are inventory observations, not registered targets.
+        # Read only the staged discovery snapshot; do not probe or enroll here.
+        scanner = getattr(ctx, "scanner", None)
+        candidates = scanner.snapshot() if scanner is not None else {}
+        existing_ids = {n["id"] for n in nodes}
+        for host in candidates.get("hosts", []):
+            if host.get("id") == "local" or host.get("excluded") or host.get("state") == "excluded":
+                continue
+            provider_ids = host.get("provider_ids") or {}
+            if any(f"ssh:{provider_ids.get(p)}" in existing_ids for p in ("ssh_target", "worker")):
+                continue
+            if host.get("managed"):
+                continue
+            node_id = "candidate:" + str(host["id"])
+            name = str(host.get("display_name") or host["id"])
+            state_name = host.get("state") or "new"
+            status = "stale" if state_name == "stale" else "disconnected" if host.get("online") is False else "untested"
+            dn, grp = label_for(node_id, None, "discovered")
+            nodes.append({
+                "id": node_id, "type": "remote-host", "kind": host.get("kind") or "unknown",
+                "label": name, "display_name": dn, "group": grp, "status": status,
+                "ownership": "external",
+                "detail": {"hostname": name, "os": host.get("os"), "addresses": host.get("addresses") or [],
+                           "providers": sorted(provider_ids), "discovery_state": state_name,
+                           "online_reported": host.get("online"), "observed_at": host.get("last_listed"),
+                           "managed": False, "note": "Discovered candidate; reachability and management access not verified."},
+            })
+            edges.append({"id": f"gateway->{node_id}", "from": "gateway", "to": node_id,
+                          "transport": "tailscale" if "tailscale" in provider_ids else "discovery",
+                          "protocol": "inventory", "exposure": "tailnet" if "tailscale" in provider_ids else "unknown",
+                          "status": status, "direct": False, "proxied": False,
+                          "detail": {"note": "Provider visibility only; not a verified connection."}})
+
         # Workers report process health and payload counters separately from SSH control.
         manager = getattr(ctx, "workers", None)
         snapshot = getattr(manager, "cache", None) or {}
