@@ -30,6 +30,26 @@ client that supports the adapter below; it does not constitute independent
 verification by Loopback. Missing arrival alone is never labelled an OpenAI
 rejection.
 
+## Linux privilege elevation and Landlock
+
+A Landlock-enforced shell is deliberately launched with Linux
+`PR_SET_NO_NEW_PRIVS`. This flag is inherited by descendants and prevents
+setuid-based elevation such as sudo. It is independent of allowed filesystem
+roots, the account's sudo group, the admin policy profile, and the gateway
+service's own systemd `NoNewPrivileges` setting.
+
+If an execute result reports the known "no new privileges" error, the
+`nonzero_exit` trace includes the fixed diagnostic
+`error_type=command_reported_no_new_privileges`. It does not retain stderr
+or command arguments. The diagnostic describes reported command output, not
+independent verification of the kernel flag. A read-only check of
+`/proc/self/status` inside that shell can verify `NoNewPrivs: 1`.
+
+Do not treat this failure as an upstream client safety rejection or try
+another execution route automatically. Any privileged operations require
+a separately designed, explicitly owner-authorized mechanism; ordinary
+sandboxed subprocesses cannot gain those privileges.
+
 ## Python MCP client adapter
 
 For a Python client that already uses the official MCP `ClientSession`, wrap
