@@ -36,6 +36,18 @@ class NgrokProviderTests(unittest.TestCase):
     def enable(self):
         return self.manager.apply_ngrok(True, "fixed.ngrok.app", str(self.credentials), True)
 
+    def test_gateway_lifecycle_preserves_dedicated_cloudflare_service(self):
+        with patch.object(self.manager, "cloudflared_pid", return_value=12345), \
+             patch("ingress._dedicated_connector", return_value=True), \
+             patch("ingress.os.kill") as kill:
+            result = self.manager.stop_cloudflare(preserve_external=True)
+            self.assertTrue(result["ok"])
+            self.assertFalse(result["stopped"])
+            kill.assert_not_called()
+            with self.assertRaisesRegex(IngressError, "supervised"):
+                self.manager.stop_cloudflare()
+            kill.assert_not_called()
+
     def test_topology_separates_live_process_from_unverified_public_route(self):
         builder = TopologyBuilder(self.ctx)
         result = builder._ingress_results({'ngrok': {'enabled': True, 'running': True}})

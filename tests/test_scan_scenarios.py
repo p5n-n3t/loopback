@@ -150,6 +150,28 @@ class ScenarioBase(unittest.TestCase):
 
 # ------------------------------------------------------------------------------ S0-S2 listing
 class ListingScenarios(ScenarioBase):
+    def test_generic_tailscale_hostname_uses_magicdns_label(self):
+        self.runner.set_tailscale({"BackendState": "Running", "Peer": {
+            "peer-a": {"HostName": "localhost", "DNSName": "iphone.example.ts.net.", "Online": True},
+            "peer-b": {"HostName": "localhost.localdomain", "DNSName": "ipad.example.ts.net.", "Online": False},
+        }})
+        snap = self.scanner([scan.TailscaleProvider()]).list_hosts()
+        names = self.by_name(snap)
+        self.assertIn("iphone", names)
+        self.assertIn("ipad", names)
+        self.assertNotIn("localhost", names)
+
+    def test_local_listing_refresh_coalesces_within_ttl(self):
+        self.runner.set_tailscale(TS_RUNNING)
+        sc = self.scanner([scan.TailscaleProvider()])
+        sc.list_if_stale()
+        sc.list_if_stale()
+        self.assertEqual(len(self.runner.of("tailscale")), 1)
+        self.clock.now += 61
+        sc.list_if_stale()
+        self.assertEqual(len(self.runner.of("tailscale")), 2)
+        self.assertEqual(self.runner.of("ssh"), [])
+
     def test_D01_fresh_machine_no_provider_no_ssh_config(self):
         providers = [scan.TailscaleProvider(), scan.MeshProvider(detector=lambda e: {"state": "missing_binary"}),
                      scan.SshConfigProvider()]

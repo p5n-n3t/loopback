@@ -297,7 +297,7 @@ function stampBar() {
 async function mount(v, lb) {
   LB = lb; T.vb = null; T.sel = null; register();
   const H = LB.H, statuses = (T.data && T.data.legend && T.data.legend.statuses) || LB.STATUS;
-  v.render(H`${LB.head('Topology', 'How clients reach this gateway and which machines it manages. Status comes from real probes; anything never probed is marked untested.')}
+  v.render(H`${LB.head('Topology', 'How clients reach this gateway, managed machines, and discovered candidates. Candidate links represent inventory visibility, not verified connections.')}
     <div class="topo-wrap"><div class="topo-bar" role="toolbar" aria-label="Topology controls">
       <button class="primary sm" data-act="topo-refresh">Refresh all</button><span class="small muted" id="topoStamp" aria-live="polite"></span><span class="spacer"></span>
       <label class="small muted" for="topoFilter">Status</label><select id="topoFilter" data-change="topo-filter">${['all', ...LB.STATUS].map(s => H`<option value="${s}"${s === T.filter ? LB.raw(' selected') : ''}>${s === 'all' ? 'All' : LB.STATUS_LABEL[s] || s}</option>`)}</select>

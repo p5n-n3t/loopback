@@ -249,5 +249,5 @@ class NgrokMixin:
     def stop_all(self) -> dict[str, Any]:
         """Stop only Loopback-owned processes. Existing Serve/Funnel routes remain intact."""
         ngrok = self.stop_ngrok()
-        cloudflare = self.stop_cloudflare()
+        cloudflare = self.stop_cloudflare(preserve_external=True)
         return {"ok": bool(ngrok.get("ok") and cloudflare.get("ok")), "ngrok": ngrok, "cloudflare": cloudflare}
