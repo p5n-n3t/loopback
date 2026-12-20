@@ -269,6 +269,9 @@ def routes(ctx: Any) -> list[Route]:
         discovery = getattr(ctx, "discovery", None)
         if discovery is not None and discovery.cached().get("generated_at") is None:
             await asyncio.to_thread(discovery.refresh)
+        scanner = getattr(ctx, "scanner", None)
+        if scanner is not None:
+            await asyncio.to_thread(scanner.list_if_stale)
         if getattr(ctx, "workers", None):
             await asyncio.to_thread(ctx.workers.snapshot)
         return JSONResponse(await asyncio.to_thread(topo.build))
@@ -279,6 +282,9 @@ def routes(ctx: Any) -> list[Route]:
         discovery = getattr(ctx, "discovery", None)
         if discovery is not None:
             await asyncio.to_thread(discovery.refresh)
+        scanner = getattr(ctx, "scanner", None)
+        if scanner is not None:
+            await asyncio.to_thread(scanner.list_hosts)
         result = await topo.refresh()
         _audit(ctx, "topology.refresh", None, detail={"duration_ms": getattr(topo, "last_refresh_ms", None)})
         return JSONResponse(result)

@@ -195,6 +195,18 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+def _dedicated_connector(pid: int | None) -> bool:
+    """Recognize our independently supervised systemd connector, not other tunnels."""
+    if not pid or not sys.platform.startswith("linux"):
+        return False
+    try:
+        groups = Path(f"/proc/{pid}/cgroup").read_text().splitlines()
+        return any(line.rsplit(":", 1)[-1].rstrip("/").endswith("/loopback-tunnel.service")
+                   for line in groups)
+    except OSError:
+        return False
+
+
 def _pid_is_cloudflared(pid: int) -> bool:
     try:
         raw = Path(f"/proc/{pid}/cmdline").read_bytes()
@@ -612,10 +624,14 @@ class IngressManager(NgrokMixin):
             self._last_error["cloudflare"] = None
             return {"ok": True, "pid": proc.pid}
 
-    def stop_cloudflare(self, timeout: float = 8.0) -> dict[str, Any]:
-        """Stop the managed cloudflared process (SIGTERM, then SIGKILL)."""
+    def stop_cloudflare(self, timeout: float = 8.0, *, preserve_external: bool = False) -> dict[str, Any]:
+        """Stop the managed process, without killing an independent service on upgrade."""
         with self._lock:
             pid = self.cloudflared_pid()
+            if _dedicated_connector(pid):
+                if preserve_external:
+                    return {"ok": True, "stopped": False, "pid": pid, "supervisor": "systemd-user"}
+                raise IngressError("Connector is supervised by loopback-tunnel.service; manage it with systemctl --user.")
             stopped = False
             if pid:
                 try:
@@ -658,6 +674,11 @@ class IngressManager(NgrokMixin):
         if name == "cloudflare":
             if not self._cfg("cloudflare").get("enabled"):
                 raise IngressError("Cloudflare ingress is not enabled")
+            if _dedicated_connector(self.cloudflared_pid()):
+                result = _run(["systemctl", "--user", "restart", "loopback-tunnel.service"], timeout=30)
+                if result.get("returncode") != 0:
+                    raise IngressError("Systemd tunnel restart failed; inspect loopback-tunnel.service.")
+                return {"ok": True, "supervisor": "systemd-user", "cloudflare": self.cloudflare_status(check_health=False)}
             self.stop_cloudflare()
             res = self.start_cloudflare()
             if not res.get("ok"):
@@ -706,6 +727,7 @@ class IngressManager(NgrokMixin):
             "access_policy": cfg.get("access_policy") or "oauth",
             "exposure": "access-protected" if cfg.get("access_policy") == "cloudflare-access" else "public",
             "installed": bool(shutil.which("cloudflared")), "running": bool(pid), "pid": pid,
+            "supervisor": "systemd-user" if _dedicated_connector(pid) else "loopback",
             "config_file": conf.is_file(), "token_file": token_present,
             "credentials_file": bool(tid) and (self.home / ".cloudflared" / f"{tid}.json").is_file(),
             "last_error": self._last_error.get("cloudflare"), "dns_ok": None, "public_health": None,
@@ -757,6 +779,8 @@ class IngressManager(NgrokMixin):
         """
         prev = self._cfg("cloudflare")
         with self._lock:
+            if _dedicated_connector(self.cloudflared_pid()):
+                raise IngressError("This tunnel is independently supervised by loopback-tunnel.service. Edit its config and restart that service; the dashboard will not replace its routes.")
             if not enabled:
                 stop = self.stop_cloudflare()
                 try:

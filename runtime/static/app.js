@@ -1055,6 +1055,9 @@ views.shell = async v => {
       ${name === curP ? '' : H`<div class="row end"><button class="sm" data-act="set-profile" data-name="${name}" data-title="${p.title || name}">Use ${p.title || name}</button></div>`}</section>`)}
     ${card('Effective permissions', H`${permsHtml(perm, sb)}<p class="small muted">Profile + switches + what the OS sandbox enforces.</p>`)}
     ${card('Capabilities', H`${flag('allow_process_control', 'Process control', 'List and signal processes owned by the service user.')}${flag('allow_fleet', 'Fleet routing', 'Route MCP calls to registered nodes and SSH targets.')}${flag('allow_browser', 'Browser automation', 'Optional headless browser adapter.')}${flag('allow_desktop', 'Desktop automation', 'Native keyboard, mouse and screenshots.')}`)}
+    ${card('Execution security', H`${sandboxHtml(sb)}
+      <label class="switch"><span><b>OS sandbox enforcement</b><small>On: automatic OS confinement. Off: commands run with the service account's normal OS privileges, including its existing sudo rights.</small></span><input type="checkbox" data-change="sandbox-enforcement"${chk((cfg.sandbox || {}).backend !== 'none')} aria-label="OS sandbox enforcement"></label>
+      <p class="small muted">${sb.backend === 'landlock' ? 'Landlock sets NoNewPrivileges and prevents sudo elevation.' : sb.active ? 'An active sandbox can constrain privilege elevation.' : 'No OS confinement. Sudo still depends on the operating system’s authorization.'} Changes apply to newly launched processes; existing jobs and terminals retain their previous execution context.</p>`, 'c6')}
     ${card('Unenforced shell acknowledgement', H`${sb.active ? H`<div class="alert ok"><span>The OS sandbox (${sb.backend}) is active; no acknowledgement is needed.</span></div>` :
       al('critical', 'No OS sandbox is active.', H`Acknowledging lets restricted profiles run shell commands <b>without confinement</b>: they can touch anything the service user can. Prefer bubblewrap or Landlock.`)}
       <label class="check"><input type="checkbox" data-change="ack"${chk(ack)}> <span>I understand shell commands may run without OS confinement on this machine<small>Writes <code>sandbox.acknowledge_unenforced</code></small></span></label>`, { cls: 'c6', id: 'ack' })}
@@ -1068,6 +1071,16 @@ A['set-profile'] = async t => {
 };
 C['policy-flag'] = async t => {
   try { await put('/api/admin/policy', { [t.dataset.key]: t.checked }); toast('Saved', 'ok'); } catch (e) { t.checked = !t.checked; throw e; }
+};
+C['sandbox-enforcement'] = async t => {
+  const enabled = t.checked;
+  if (!enabled && !await modal({title: 'Disable OS sandbox?', danger: true, typed: 'DISABLE SANDBOX', ok: 'Disable sandbox', body: H`<p>New shell commands, jobs and terminals will run without OS filesystem confinement. They can access anything the service account can access, and may use its existing sudo rights. This also removes kernel protection of denied paths. MCP authentication and command policy remain in effect. Only proceed on a machine you deliberately administer.</p>`})) { t.checked = true; return; }
+  t.disabled = true;
+  try {
+    await put('/api/admin/config', {sandbox: enabled ? {backend:'auto', require_enforcement:true, acknowledge_unenforced:false} : {backend:'none', require_enforcement:false, acknowledge_unenforced:true}});
+    done(enabled ? 'Automatic OS sandbox selected' : 'OS sandbox disabled');
+  } catch(e) { t.checked = !enabled; throw e; }
+  finally { t.disabled = false; }
 };
 C.ack = async t => {
   if (t.checked && !await confirmDo('Allow unconfined shell?', H`<p>Commands from MCP clients will run <b>without OS sandboxing</b>. Path policy cannot stop a shell command from reading other files.</p>`, 'I understand')) { t.checked = false; return; }
@@ -1297,7 +1310,7 @@ views.cloudflare = async v => {
   const prot = c.access_policy === 'cloudflare-access' || c.access_policy === 'both';
   v.render(H`${head('Public tunnels', 'Publish this machine through a named Cloudflare tunnel or a fixed ngrok URL.', H`<button data-act="ing-restart" data-name="cloudflare">Restart</button>`)}${bothNote(ing)}
     <div class="grid">${card('Status', H`<div class="chips">${cf.enabled ? badge('public', 'bad') : badge('off', 'off')}${cf.enabled && prot ? badge('access-protected', 'ok') : ''}</div><hr class="sep">
-      ${kv([['Enabled', yes(cf.enabled)], ['Hostname', cf.hostname ? H`<code>${cf.hostname}</code>` : null], ['Tunnel', cf.tunnel_id_prefix ? H`<code>${cf.tunnel_id_prefix}…</code>` : null], ['cloudflared installed', ob(cf.installed)], ['Running', ob(cf.running, 'running', 'stopped')], ['Status', cf.status], ['DNS', ob(cf.dns_ok, 'ok', 'not resolving')], ['Public health', cf.public_health == null ? null : typeof cf.public_health === 'object' ? safeKv(cf.public_health) : cf.public_health], ['Last error', cf.last_error || null]])}`)}
+      ${kv([['Enabled', yes(cf.enabled)], ['Hostname', cf.hostname ? H`<code>${cf.hostname}</code>` : null], ['Tunnel', cf.tunnel_id_prefix ? H`<code>${cf.tunnel_id_prefix}…</code>` : null], ['cloudflared installed', ob(cf.installed)], ['Running', ob(cf.running, 'running', 'stopped')], ['Supervisor', cf.supervisor], ['Status', cf.status], ['DNS', ob(cf.dns_ok, 'ok', 'not resolving')], ['Public health', cf.public_health == null ? null : typeof cf.public_health === 'object' ? safeKv(cf.public_health) : cf.public_health], ['Last error', cf.last_error || null]])}`)}
     ${card('Configuration', H`<form data-form="cloudflare">${errBox}
       <label class="check"><input type="checkbox" name="enabled"${chk(c.enabled)}> <span><b>Enable Cloudflare Tunnel</b><small>Publishes the MCP endpoint on the internet.</small></span></label>
       ${fld('Public hostname', 'f_hostname', inp('hostname', c.hostname, { ph: 'loopback.example.com' }))}

@@ -187,7 +187,10 @@ class TailscaleProvider:
             if not isinstance(peer, dict):
                 continue
             dns = str(peer.get("DNSName") or "").rstrip(".") or None
-            name = str(peer.get("HostName") or (dns.split(".")[0] if dns else key))[:80]
+            hostname = str(peer.get("HostName") or "").strip()
+            if not hostname or hostname.lower().rstrip(".") in {"localhost", "localhost.localdomain"}:
+                hostname = dns.split(".")[0] if dns else hostname or str(key)
+            name = hostname[:80]
             ips = [str(a) for a in peer.get("TailscaleIPs") or [] if isinstance(a, str)]
             endpoint = dns or (ips[0] if ips else None)
             # A tailnet name is a candidate SSH route only. It is used when the operator selects the host,
@@ -647,6 +650,16 @@ class StagedScanner:
         entry.update(detail)
 
     # ---------------------------------------------------------------- S0..S2 (no remote contact)
+    def list_if_stale(self, max_age: float = 60.0) -> dict[str, Any]:
+        """Coalesce refreshes; only read local providers, never probe candidates."""
+        with self._lock:
+            latest = max((float(run.get("finished_at") or 0)
+                          for run in self.state.get("runs", [])
+                          if run.get("kind") == "list" and run.get("status") == "done"), default=0)
+            if latest and self.env.clock() - latest < max_age:
+                return self.snapshot()
+            return self.list_hosts()
+
     def list_hosts(self) -> dict[str, Any]:
         """Run S0–S2. Reads local provider state only; contacts no remote host."""
         with self._lock:

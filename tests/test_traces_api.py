@@ -103,6 +103,17 @@ class TraceApiTests(unittest.TestCase):
         self.call(trace_id)
         self.assertEqual(self.report(trace_id)["trace"]["classification"], "successful_execution")
 
+    def test_landlock_privilege_error_is_recorded_without_command_output(self):
+        with patch.object(self.s, "_trace_stage") as stage:
+            self.s._trace_return("execute", {"returncode": 1, "duration_ms": 5,
+                "sandbox": "landlock", "stderr": "sudo: The no new privileges flag is set. PRIVATE"})
+            stage.assert_called_once_with("nonzero_exit", returncode=1, duration_ms=5,
+                                          error_type="command_reported_no_new_privileges")
+        with patch.object(self.s, "_trace_stage") as stage:
+            self.s._trace_return("execute", {"returncode": 1, "duration_ms": 5,
+                "sandbox": "landlock", "stderr": "ordinary failure"})
+            stage.assert_called_once_with("nonzero_exit", returncode=1, duration_ms=5)
+
     def test_generic_tool_automatic_trace_and_no_execution_claim(self):
         r = self.c.post("/mcp", headers={**MCP_HEADERS, **self.headers[0]}, json={
             "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "machine_info", "arguments": {}}})

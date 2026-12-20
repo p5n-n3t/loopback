@@ -544,7 +544,8 @@ class TopologyBuilder:
                           "detail": {"note": "tailscaled terminates TLS and proxies to the local listener"}})
 
         # SSH targets -------------------------------------------------------
-        for t in self._ssh_targets():
+        ssh_targets = self._ssh_targets()
+        for t in ssh_targets:
             name = t["name"]
             node_id, edge_id = f"ssh:{name}", f"gateway->ssh:{name}"
             probe = t.get("last_probe") or {}
@@ -593,6 +594,64 @@ class TopologyBuilder:
                           "proxied": False, "jobs_running": jobs.get(name, 0),
                           **self._status(stored or None, disabled=not bool(n.get("enabled", True))),
                           "detail": {"via": via}})
+
+        # Unmanaged candidates are inventory observations, not registered targets.
+        # Read only the staged discovery snapshot; do not probe or enroll here.
+        scanner = getattr(ctx, "scanner", None)
+        candidates = scanner.snapshot() if scanner is not None else {}
+        existing = {n["id"]: n for n in nodes}
+        aliases = {}
+        for target in ssh_targets:
+            if target.get("use_ssh_config"):
+                aliases.setdefault(str(target.get("host") or ""), []).append("ssh:" + target["name"])
+        visible = candidates.get("hosts", [])
+        name_counts: dict[str, int] = {}
+        for item in visible:
+            if item.get("id") != "local" and not item.get("excluded"):
+                key = str(item.get("display_name") or "").casefold()
+                name_counts[key] = name_counts.get(key, 0) + 1
+        for host in visible:
+            if host.get("id") == "local" or host.get("excluded") or host.get("state") == "excluded":
+                continue
+            provider_ids = host.get("provider_ids") or {}
+            registered = {f"ssh:{provider_ids.get(p)}" for p in ("ssh_target", "worker")} & existing.keys()
+            # An explicitly registered SSH alias is the same configuration record.
+            # A matching short hostname alone is NOT proof of physical identity.
+            if set(provider_ids) == {"ssh_config"}:
+                registered.update(aliases.get(str(provider_ids["ssh_config"]), []))
+            if registered:
+                for target_id in sorted(registered):
+                    detail = existing[target_id]["detail"]
+                    detail.setdefault("discovery_observations", []).append({
+                        "providers": sorted(provider_ids), "addresses": host.get("addresses") or [],
+                        "state": host.get("state"), "online_reported": host.get("online"),
+                        "observed_at": host.get("last_listed"),
+                    })
+                continue
+            if host.get("managed") and not provider_ids:
+                continue
+            node_id = "candidate:" + str(host["id"])
+            name = str(host.get("display_name") or host["id"])
+            state_name = host.get("state") or "new"
+            source = "Tailscale" if "tailscale" in provider_ids else "SSH alias" if "ssh_config" in provider_ids else "Discovery"
+            if name_counts.get(name.casefold(), 0) > 1 or any(n.get("label", "").casefold() == name.casefold() for n in existing.values()):
+                name += " · " + source
+            status = "stale" if state_name == "stale" else "disconnected" if host.get("online") is False else "untested"
+            dn, grp = label_for(node_id, None, "discovered")
+            nodes.append({
+                "id": node_id, "type": "remote-host", "kind": host.get("kind") or "unknown",
+                "label": name, "display_name": dn, "group": grp, "status": status,
+                "ownership": "external",
+                "detail": {"hostname": name, "os": host.get("os"), "addresses": host.get("addresses") or [],
+                           "providers": sorted(provider_ids), "discovery_state": state_name,
+                           "online_reported": host.get("online"), "observed_at": host.get("last_listed"),
+                           "managed": False, "note": "Discovered candidate; reachability and management access not verified."},
+            })
+            edges.append({"id": f"gateway->{node_id}", "from": "gateway", "to": node_id,
+                          "transport": "tailscale" if "tailscale" in provider_ids else "discovery",
+                          "protocol": "inventory", "exposure": "tailnet" if "tailscale" in provider_ids else "unknown",
+                          "status": status, "direct": False, "proxied": False,
+                          "detail": {"note": "Provider visibility only; not a verified connection."}})
 
         # Workers report process health and payload counters separately from SSH control.
         manager = getattr(ctx, "workers", None)
@@ -845,6 +904,9 @@ class TopologyBuilder:
     async def refresh(self) -> dict[str, Any]:
         """Probe every configured edge (concurrency 4), persist results, return :meth:`build`."""
         started = time.monotonic()
+        scanner = getattr(self.ctx, "scanner", None)
+        if scanner is not None:
+            await asyncio.to_thread(scanner.list_if_stale)
         sem = asyncio.Semaphore(4)
         results: dict[str, dict[str, Any]] = {}
 

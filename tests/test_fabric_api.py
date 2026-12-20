@@ -119,7 +119,9 @@ class FabricApiTests(unittest.TestCase):
         self.assertIn("exposure", status["cloudflare"])
         r = self.c.put("/api/admin/ingress/tailscale", json={"enabled": True, "mode": "funnel", "https_port": 443}, headers=self.csrf)
         self.assertEqual(r.status_code, 400)  # needs confirm_public (and tailscale is not installed here)
-        r = self.c.put("/api/admin/ingress/tailscale", json={"enabled": True, "mode": "funnel", "https_port": 443, "confirm_public": True}, headers=self.csrf)
+        # Never let this fixture publish a real Funnel on a developer machine.
+        with patch("ingress.shutil.which", return_value=None):
+            r = self.c.put("/api/admin/ingress/tailscale", json={"enabled": True, "mode": "funnel", "https_port": 443, "confirm_public": True}, headers=self.csrf)
         self.assertIn(r.status_code, {400, 409, 503})
         self.assertFalse(self.server.CTX.config.data["ingress"]["tailscale"]["enabled"])
         r = self.c.put("/api/admin/ingress/cloudflare", json={"enabled": True, "hostname": "not a host"}, headers=self.csrf)

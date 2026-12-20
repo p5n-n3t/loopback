@@ -255,6 +255,7 @@ class LandlockBackend:
         if self.abi <= 0:
             return SandboxStatus(self.name, False, False, "Landlock is not available in this kernel (needs Linux 5.13+ with the LSM enabled)")
         caveats = ["Landlock cannot subtract a denied subtree from an allowed tree; such trees are granted child-by-child, so a file created directly in that top-level directory becomes accessible at the next command."]
+        caveats.append("Landlock applies Linux NoNewPrivileges to command subprocesses. sudo and other setuid privilege elevation cannot work in that execution context; expanding allowed roots does not change this.")
         if self.abi < 2:
             caveats.append("ABI 1: renames and hard links across directory rules are always refused.")
         return SandboxStatus(self.name, True, True, None, abi=self.abi, enforces_denied_subpaths=True, caveats=caveats)
