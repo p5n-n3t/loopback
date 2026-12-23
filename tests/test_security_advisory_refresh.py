@@ -1382,17 +1382,17 @@ class TestCoverageMalformedVulnItems(unittest.TestCase):
         self.assertEqual(result.advisories_found, 0)
         self.assertEqual(result.coverage, "full")
 
-    # --- mismatched (not malformed) entries must NOT degrade coverage ---
+    # A dropped result must never be reported as complete coverage.
 
-    def test_package_mismatch_alone_does_not_degrade_coverage(self):
+    def test_package_mismatch_degrades_coverage(self):
         # Advisory is for a different package entirely — legitimate skip
         response = _osv_response([_make_vuln(pkg_name="other-pkg")])
         r = OsvRefresher(self._cfg(), _http_post=_make_http_ok(response), _sleep=lambda _: None)
         result = r.refresh()
         self.assertTrue(result.ok)
         self.assertEqual(result.advisories_found, 0)
-        self.assertEqual(result.coverage, "full",
-                         "package mismatch is a legitimate skip, not a protocol violation")
+        self.assertEqual(result.coverage, "unknown",
+                         "a skipped advisory cannot establish complete coverage")
 
 
 if __name__ == "__main__":

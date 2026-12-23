@@ -1046,6 +1046,15 @@ class OsvRefresher:
                 ):
                     coverage_full = False
                 advs = self._vulns_to_advisories(vulns, spec, truncated=truncated)
+                # A response may use a different package spelling or contain
+                # malformed affected entries.  If conversion drops an ID we
+                # cannot claim complete coverage of the queried package.
+                returned_ids = {
+                    str(v.get("id") or "").strip()
+                    for v in _capped if isinstance(v, dict)
+                } - {""}
+                if returned_ids - {adv.osv_id for adv in advs}:
+                    coverage_full = False
                 for adv in advs:
                     if adv.coverage == "unknown":
                         coverage_full = False
