@@ -28,6 +28,9 @@ class BrowserAdapter:
 
     def __init__(self, executable: str = "agent-browser", *, url_policy: Callable[[], UrlPolicy] | None = None,
                  session_ttl: float = 1800, runner: Callable[..., subprocess.CompletedProcess[str]] | None = None):
+        if executable == "agent-browser":
+            from optional_tools import find_browser
+            executable = find_browser() or executable
         self.executable = executable
         self.url_policy = url_policy or UrlPolicy
         self.session_ttl = session_ttl
@@ -103,14 +106,22 @@ class BrowserAdapter:
 
     def open(self, url: str, session: str = "loopback", *, owner: str | None = None) -> dict[str, Any]:
         checked = self.url_policy().check(url)
-        out = self._run(session, ["open", url], owner=owner)
-        final = self._run(session, ["get", "url"], owner=owner).strip()
+        try:
+            out = self._run(session, ["open", url], owner=owner)
+            final = self._run(session, ["get", "url"], owner=owner).strip()
+            if not final:
+                raise RuntimeError("browser did not report a final URL")
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            self.last_verified = {"ok": False, "checked_at": time.time()}
+            self._close_quietly(session, owner)
+            raise
         if final and final != url:
             try:
                 self.url_policy().check(final)
             except UrlPolicyError as exc:
                 self._close_quietly(session, owner)
                 raise UrlPolicyError(exc.code, f"navigation ended at a URL outside policy and the session was closed ({exc})") from None
+        self.last_verified = {"ok": True, "checked_at": time.time()}
         return {"session": session, "url": url, "final_url": final or url, "exposure": checked["exposure"], "output": out[-4000:]}
 
     def _close_quietly(self, session: str, owner: str | None) -> None:

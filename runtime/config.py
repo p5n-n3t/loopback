@@ -38,6 +38,7 @@ def default_config() -> dict[str, Any]:
         "initial_cwd": None,
         "command_timeout": 120,
         "max_output_bytes": 1048576,
+        "max_mcp_request_bytes": 16 * 1024 * 1024,
         "startup_timeout": 15,
         "ingress": {
             "local": {"enabled": True},
@@ -112,6 +113,12 @@ def default_config() -> dict[str, Any]:
             "job_log_max_bytes": 64 * 1024 * 1024,
             "max_completed_jobs": 200,
             "max_running_jobs_per_principal": 16,
+            "max_running_jobs_total": 64,
+            "max_terminals_total": 32,
+            "resource_admission_enabled": True,
+            "security_learning_enabled": False,
+            "security_learning_since": 0,
+            "security_learning_freeze": 0,
             "max_terminals_per_principal": 8,
             "terminal_idle_seconds": 4 * 3600,
         },
@@ -135,6 +142,26 @@ def _deep_merge(base: dict[str, Any], updates: dict[str, Any]) -> dict[str, Any]
         else:
             out[key] = copy.deepcopy(value)
     return out
+
+
+def public_authorities(data: dict[str, Any]) -> list[str]:
+    """Canonical HTTPS authorities shared by OAuth, CLI, dashboard and health checks."""
+    ingress = data.get("ingress") or {}
+    hosts = []
+    known = set()
+    for key, field in (("ngrok", "hostname"), ("cloudflare", "hostname"), ("tailscale", "dns_name")):
+        section = ingress.get(key) or {}
+        host = str(section.get(field) or "").lower().rstrip(".")
+        if not host or not HOSTNAME_RE.fullmatch(host):
+            continue
+        known.add(host)
+        if section.get("enabled"):
+            port = section.get("https_port", 443) if key == "tailscale" else 443
+            hosts.append(host if port == 443 else f"{host}:{port}")
+    legacy = str(data.get("public_host") or "").lower().rstrip(".")
+    if legacy not in known and legacy not in {"localhost", "127.0.0.1"} and HOSTNAME_RE.fullmatch(legacy):
+        hosts.append(legacy)
+    return list(dict.fromkeys(hosts))
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
@@ -203,7 +230,7 @@ def validate(cfg: dict[str, Any]) -> list[str]:
     host = str(cfg.get("public_host") or "")
     if host and host not in {"localhost", "127.0.0.1"} and not HOSTNAME_RE.match(host):
         errors.append(f"public_host is not a valid hostname: {host}")
-    for key in ("command_timeout", "max_output_bytes", "startup_timeout"):
+    for key in ("command_timeout", "max_output_bytes", "startup_timeout", "max_mcp_request_bytes"):
         value = cfg.get(key)
         if not isinstance(value, int) or value <= 0:
             errors.append(f"{key} must be a positive integer")
@@ -211,6 +238,8 @@ def validate(cfg: dict[str, Any]) -> list[str]:
         errors.append("command_timeout must be at most 86400 seconds")
     if isinstance(cfg.get("max_output_bytes"), int) and cfg["max_output_bytes"] > 64 * 1024 * 1024:
         errors.append("max_output_bytes must be at most 64 MiB")
+    if isinstance(cfg.get("max_mcp_request_bytes"), int) and cfg["max_mcp_request_bytes"] > 64 * 1024 * 1024:
+        errors.append("max_mcp_request_bytes must be at most 64 MiB")
     shell = cfg.get("shell")
     if shell is not None and (not isinstance(shell, str) or not shell.strip()):
         errors.append("shell must be null or a non-empty path")
@@ -279,10 +308,15 @@ def validate(cfg: dict[str, Any]) -> list[str]:
     for key in ("update_check_interval_hours", "backup_retention", "log_max_bytes", "log_backups",
                 "probe_interval_seconds", "history_retention_days", "audit_retention_days", "disk_warn_percent",
                 "job_log_max_bytes", "max_completed_jobs", "max_running_jobs_per_principal",
-                "max_terminals_per_principal", "terminal_idle_seconds"):
+                "max_terminals_per_principal", "max_running_jobs_total", "max_terminals_total", "terminal_idle_seconds",
+                "security_learning_since", "security_learning_freeze"):
         value = mt.get(key)
         if not isinstance(value, int) or value < 0:
             errors.append(f"maintenance.{key} must be a non-negative integer")
+    if type(mt.get("security_learning_enabled")) is not bool:
+        errors.append("maintenance.security_learning_enabled must be boolean")
+    if type(mt.get("resource_admission_enabled")) is not bool:
+        errors.append("maintenance.resource_admission_enabled must be boolean")
     if isinstance(mt.get("probe_interval_seconds"), int) and 0 < mt["probe_interval_seconds"] < 10:
         errors.append("maintenance.probe_interval_seconds must be 0 (off) or at least 10")
     if isinstance(mt.get("disk_warn_percent"), int) and mt["disk_warn_percent"] > 100:
@@ -338,24 +372,42 @@ class ConfigStore:
 
     def public_hosts(self) -> list[str]:
         """Every hostname clients may use to reach this instance, most public first."""
-        hosts: list[str] = []
-        ing = self.data.get("ingress", {})
-        cf = ing.get("cloudflare", {})
-        ts = ing.get("tailscale", {})
-        ng = ing.get("ngrok", {})
-        if ng.get("enabled") and ng.get("hostname"):
-            hosts.append(str(ng["hostname"]).lower())
-        if cf.get("enabled") and cf.get("hostname"):
-            hosts.append(str(cf["hostname"]).lower())
-        if ts.get("enabled") and ts.get("dns_name"):
-            hosts.append(str(ts["dns_name"]).lower().rstrip("."))
+        return list(dict.fromkeys(host.partition(":")[0] for host in self.public_authorities()))
+
+    def public_authorities(self) -> list[str]:
+        return public_authorities(self.data)
+
+    def dashboard_endpoint(self, authority: str) -> dict[str, str]:
+        """Label this request using only configured authorities, without reflecting headers."""
+        value = authority.strip().lower()
+        ingress = self.data["ingress"]
+        ts = ingress["tailscale"]
+        mode = "Tailscale Funnel" if ts.get("mode") == "funnel" else "Tailscale Serve"
+        configured = set()
+        for key, label, field, port in (
+            ("cloudflare", "Cloudflare", "hostname", 443),
+            ("tailscale", mode, "dns_name", int(ts.get("https_port") or 443)),
+            ("ngrok", "ngrok", "hostname", 443),
+        ):
+            section = ingress[key]
+            host = str(section.get(field) or "").lower().rstrip(".")
+            if not HOSTNAME_RE.fullmatch(host):
+                continue
+            configured.add(host)
+            endpoint = host if port == 443 else f"{host}:{port}"
+            if section.get("enabled") and value in {endpoint, f"{host}:{port}"}:
+                return {"provider": label, "host": endpoint}
+        for host in ("localhost", "127.0.0.1", "[::1]"):
+            if value in {host, f"{host}:{self.port}"}:
+                return {"provider": "Local", "host": f"{host}:{self.port}"}
         legacy = str(self.data.get("public_host") or "").lower().rstrip(".")
-        if legacy and legacy not in {"localhost", "127.0.0.1"} and legacy not in hosts:
-            hosts.append(legacy)
-        return hosts
+        if (legacy not in configured and HOSTNAME_RE.fullmatch(legacy)
+                and value in {legacy, f"{legacy}:443"}):
+            return {"provider": "Reverse proxy", "host": legacy}
+        return {"provider": "Unrecognized", "host": "Address not configured"}
 
     def base_urls(self) -> list[str]:
-        urls = [f"https://{h}" for h in self.public_hosts()]
+        urls = [f"https://{h}" for h in self.public_authorities()]
         urls.append(f"http://127.0.0.1:{self.port}")
         urls.append(f"http://localhost:{self.port}")
         return urls

@@ -159,6 +159,7 @@ class Principal:
     token_id: str | None = None
     client_id: str | None = None
     resource: str | None = None
+    family_id: str | None = None
 
     def has(self, scope: str | None) -> bool:
         return scope_satisfied(self.scopes, scope)
@@ -171,6 +172,7 @@ class Principal:
             "scopes": sorted(self.scopes),
             "token_id": self.token_id,
             "client_id": self.client_id,
+            "family_id": self.family_id,
         }
 
 
@@ -697,14 +699,16 @@ class AuthStore:
         if claims.get("iss") not in self.base_urls:
             raise AuthError("invalid_token", "unexpected issuer", 401)
         with self._connect() as db:
-            row = db.execute("SELECT revoked_at FROM access_tokens WHERE jti=?", (claims["jti"],)).fetchone()
+            row = db.execute("SELECT revoked_at, family_id FROM access_tokens WHERE jti=?", (claims["jti"],)).fetchone()
         if row is None or row["revoked_at"] is not None:
             raise AuthError("invalid_token", "access token revoked", 401)
+        family_id: str | None = row["family_id"]
         client = self.get_client(str(claims["client_id"]))
         display = client["client_name"] if client else str(claims["client_id"])
         return Principal(kind="oauth", subject=str(claims["sub"]), display=display,
                          scopes=normalize_scopes(claims.get("scope")), token_id=str(claims["jti"]),
-                         client_id=str(claims["client_id"]), resource=str(claims["aud"]))
+                         client_id=str(claims["client_id"]), resource=str(claims["aud"]),
+                         family_id=family_id)
 
     def issue_refresh_token(self, *, client_id: str, resource: str, scopes: set[str], family_id: str | None = None) -> tuple[str, str]:
         token = "lbr_" + secrets.token_urlsafe(40)

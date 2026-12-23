@@ -1,0 +1,267 @@
+[
+  {
+    "tool": "browser_click",
+    "verdict": "PASS",
+    "fixture": "test_browser_session"
+  },
+  {
+    "tool": "browser_close",
+    "verdict": "PASS",
+    "fixture": "test_browser_session"
+  },
+  {
+    "tool": "browser_fill",
+    "verdict": "PASS",
+    "fixture": "test_browser_session"
+  },
+  {
+    "tool": "browser_get_url",
+    "verdict": "PASS",
+    "fixture": "test_browser_session"
+  },
+  {
+    "tool": "browser_open",
+    "verdict": "PASS",
+    "fixture": "test_browser_session"
+  },
+  {
+    "tool": "browser_snapshot",
+    "verdict": "PASS",
+    "fixture": "test_browser_session"
+  },
+  {
+    "tool": "browser_status",
+    "verdict": "PASS",
+    "fixture": "test_browser_session"
+  },
+  {
+    "tool": "connections",
+    "verdict": "PASS",
+    "fixture": "test_system_and_registry"
+  },
+  {
+    "tool": "desktop_activate_window",
+    "verdict": "PASS",
+    "fixture": "test_desktop_session"
+  },
+  {
+    "tool": "desktop_click",
+    "verdict": "PASS",
+    "fixture": "test_desktop_session"
+  },
+  {
+    "tool": "desktop_key",
+    "verdict": "PASS",
+    "fixture": "test_desktop_session"
+  },
+  {
+    "tool": "desktop_screenshot",
+    "verdict": "PASS",
+    "fixture": "test_desktop_session"
+  },
+  {
+    "tool": "desktop_status",
+    "verdict": "PASS",
+    "fixture": "test_desktop_session"
+  },
+  {
+    "tool": "desktop_type",
+    "verdict": "PASS",
+    "fixture": "test_desktop_session"
+  },
+  {
+    "tool": "desktop_windows",
+    "verdict": "PASS",
+    "fixture": "test_desktop_session"
+  },
+  {
+    "tool": "diagnostics",
+    "verdict": "PASS",
+    "fixture": "test_system_and_registry"
+  },
+  {
+    "tool": "docx_replace_text",
+    "verdict": "PASS",
+    "fixture": "test_documents_with_readback"
+  },
+  {
+    "tool": "docx_text",
+    "verdict": "PASS",
+    "fixture": "test_documents_with_readback"
+  },
+  {
+    "tool": "execute",
+    "verdict": "PASS",
+    "fixture": "test_command_job_and_terminal"
+  },
+  {
+    "tool": "git_info",
+    "verdict": "PASS",
+    "fixture": "test_files_and_git"
+  },
+  {
+    "tool": "job_list",
+    "verdict": "PASS",
+    "fixture": "test_command_job_and_terminal"
+  },
+  {
+    "tool": "job_output",
+    "verdict": "PASS",
+    "fixture": "test_command_job_and_terminal"
+  },
+  {
+    "tool": "job_start",
+    "verdict": "PASS",
+    "fixture": "test_command_job_and_terminal"
+  },
+  {
+    "tool": "job_stop",
+    "verdict": "PASS",
+    "fixture": "test_command_job_and_terminal"
+  },
+  {
+    "tool": "list_dir",
+    "verdict": "PASS",
+    "fixture": "test_files_and_git"
+  },
+  {
+    "tool": "machine_info",
+    "verdict": "PASS",
+    "fixture": "test_system_and_registry"
+  },
+  {
+    "tool": "node_call",
+    "verdict": "PASS",
+    "fixture": "test_disposable_remote_node"
+  },
+  {
+    "tool": "node_diagnostics",
+    "verdict": "PASS",
+    "fixture": "test_disposable_remote_node"
+  },
+  {
+    "tool": "node_execute",
+    "verdict": "PASS",
+    "fixture": "test_disposable_remote_node"
+  },
+  {
+    "tool": "node_list",
+    "verdict": "PASS",
+    "fixture": "test_system_and_registry"
+  },
+  {
+    "tool": "node_read_file",
+    "verdict": "PASS",
+    "fixture": "test_disposable_remote_node"
+  },
+  {
+    "tool": "patch_file",
+    "verdict": "PASS",
+    "fixture": "test_files_and_git"
+  },
+  {
+    "tool": "pdf_extract_pages",
+    "verdict": "PASS",
+    "fixture": "test_documents_with_readback"
+  },
+  {
+    "tool": "pdf_merge",
+    "verdict": "PASS",
+    "fixture": "test_documents_with_readback"
+  },
+  {
+    "tool": "pdf_text",
+    "verdict": "PASS",
+    "fixture": "test_documents_with_readback"
+  },
+  {
+    "tool": "permissions",
+    "verdict": "PASS",
+    "fixture": "test_system_and_registry"
+  },
+  {
+    "tool": "policy_status",
+    "verdict": "PASS",
+    "fixture": "test_system_and_registry"
+  },
+  {
+    "tool": "process_kill",
+    "verdict": "PASS",
+    "fixture": "test_process_signal_owned_fixture"
+  },
+  {
+    "tool": "process_list",
+    "verdict": "PASS",
+    "fixture": "test_process_signal_owned_fixture"
+  },
+  {
+    "tool": "read_file",
+    "verdict": "PASS",
+    "fixture": "test_files_and_git"
+  },
+  {
+    "tool": "route_recommend",
+    "verdict": "PASS",
+    "fixture": "test_ssh_session"
+  },
+  {
+    "tool": "search_text",
+    "verdict": "PASS",
+    "fixture": "test_files_and_git"
+  },
+  {
+    "tool": "ssh_execute",
+    "verdict": "PASS",
+    "fixture": "test_ssh_session"
+  },
+  {
+    "tool": "ssh_target_list",
+    "verdict": "PASS",
+    "fixture": "test_system_and_registry"
+  },
+  {
+    "tool": "tail_file",
+    "verdict": "PASS",
+    "fixture": "test_files_and_git"
+  },
+  {
+    "tool": "terminal_close",
+    "verdict": "PASS",
+    "fixture": "test_command_job_and_terminal"
+  },
+  {
+    "tool": "terminal_read",
+    "verdict": "PASS",
+    "fixture": "test_command_job_and_terminal"
+  },
+  {
+    "tool": "terminal_resize",
+    "verdict": "PASS",
+    "fixture": "test_command_job_and_terminal"
+  },
+  {
+    "tool": "terminal_start",
+    "verdict": "PASS",
+    "fixture": "test_command_job_and_terminal"
+  },
+  {
+    "tool": "terminal_write",
+    "verdict": "PASS",
+    "fixture": "test_command_job_and_terminal"
+  },
+  {
+    "tool": "write_file",
+    "verdict": "PASS",
+    "fixture": "test_files_and_git"
+  },
+  {
+    "tool": "xlsx_read_range",
+    "verdict": "PASS",
+    "fixture": "test_documents_with_readback"
+  },
+  {
+    "tool": "xlsx_write_range",
+    "verdict": "PASS",
+    "fixture": "test_documents_with_readback"
+  }
+]

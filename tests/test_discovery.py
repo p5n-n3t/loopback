@@ -232,14 +232,15 @@ class TopologyAndApiTests(unittest.TestCase):
         self.assertTrue(any(e["from"] == provider["id"] and e["to"] == "gateway" for e in graph["edges"]))
         self.assertFalse(any(n["id"].startswith("declared-mcp:") for n in graph["nodes"]))
 
-    def test_topology_first_load_populates_cold_inventory(self):
+    def test_topology_first_load_does_not_contact_remote_inventory(self):
         with patch.object(self.server.CTX.discovery, "cached", return_value={"generated_at": None, "hosts": []}), \
              patch.object(self.server.CTX.discovery, "refresh") as collect, \
-             patch.object(self.server.CTX.workers, "snapshot"), \
+             patch.object(self.server.CTX.workers, "snapshot") as worker_sample, \
              patch.object(self.server.CTX.topology, "build", return_value={"nodes": [], "edges": []}):
             response = self.c.get("/api/admin/topology")
             self.assertEqual(response.status_code, 200)
-            collect.assert_called_once()
+            collect.assert_not_called()
+            worker_sample.assert_not_called()
 
     def test_topology_refresh_collects_discovery_before_build(self):
         async def build_after_discovery():
@@ -250,6 +251,56 @@ class TopologyAndApiTests(unittest.TestCase):
              patch.object(self.server.CTX.topology, "refresh", new=AsyncMock(side_effect=build_after_discovery)):
             response = self.c.post("/api/admin/topology/refresh", headers=self.csrf)
             self.assertEqual(response.status_code, 200, response.text)
+
+    def test_topology_includes_unmanaged_candidates_without_probing(self):
+        hosts = [
+            {"id": "local", "managed": True},
+            {"id": "h_online", "display_name": "unmanaged-vm", "provider_ids": {"tailscale": "peer1"},
+             "state": "new", "online": True, "addresses": ["100.64.0.10"], "managed": False},
+            {"id": "h_offline", "display_name": "offline-vm", "provider_ids": {"tailscale": "peer2"},
+             "state": "offline", "online": False},
+            {"id": "h_excluded", "display_name": "excluded-vm", "excluded": True},
+            {"id": "h_managed", "display_name": "managed-vm", "managed": True},
+            {"id": "h_stale", "display_name": "stale-vm", "state": "stale", "online": True},
+        ]
+        scanner = self.server.CTX.scanner
+        with patch.object(scanner, "snapshot", return_value={"hosts": hosts}), \
+             patch.object(scanner, "list_hosts", side_effect=AssertionError("build must not scan")):
+            graph = self.server.CTX.topology.build()
+        by_id = {n["id"]: n for n in graph["nodes"]}
+        self.assertEqual(by_id["candidate:h_online"]["status"], "untested")
+        self.assertEqual(by_id["candidate:h_offline"]["status"], "disconnected")
+        self.assertEqual(by_id["candidate:h_stale"]["status"], "stale")
+        self.assertNotIn("candidate:h_excluded", by_id)
+        self.assertNotIn("candidate:h_managed", by_id)
+        edge = next(e for e in graph["edges"] if e["to"] == "candidate:h_online")
+        self.assertFalse(edge["direct"])
+        self.assertEqual(edge["protocol"], "inventory")
+        self.assertEqual(edge["status"], "untested")
+
+    def test_registered_alias_observation_does_not_duplicate_host(self):
+        target = {"name": "fixture", "host": "fixture", "use_ssh_config": True}
+        hosts = [
+            {"id": "h_alias", "display_name": "fixture", "provider_ids": {"ssh_config": "fixture"}},
+            {"id": "h_ts", "display_name": "fixture", "provider_ids": {"tailscale": "different-network"},
+             "state": "new", "online": True},
+        ]
+        topo = self.server.CTX.topology
+        with patch.object(topo, "_ssh_targets", return_value=[target]), \
+             patch.object(self.server.CTX.scanner, "snapshot", return_value={"hosts": hosts}):
+            graph = topo.build()
+        by_id = {n["id"]: n for n in graph["nodes"]}
+        self.assertNotIn("candidate:h_alias", by_id)
+        self.assertEqual(by_id["ssh:fixture"]["detail"]["discovery_observations"][0]["providers"], ["ssh_config"])
+        self.assertEqual(by_id["candidate:h_ts"]["label"], "fixture · Tailscale")
+
+    def test_topology_refresh_lists_candidates(self):
+        with patch.object(self.server.CTX.scanner, "list_hosts") as listing, \
+             patch.object(self.server.CTX.discovery, "refresh"), \
+             patch.object(self.server.CTX.topology, "refresh", new=AsyncMock(return_value={"nodes": [], "edges": []})):
+            response = self.c.post("/api/admin/topology/refresh", headers=self.csrf)
+        self.assertEqual(response.status_code, 200)
+        listing.assert_called_once()
 
     def test_refresh_requires_csrf(self):
         self.assertEqual(self.c.post("/api/admin/discovery/refresh").status_code, 403)

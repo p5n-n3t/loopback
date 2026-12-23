@@ -11,7 +11,8 @@
 # Options (passed through to 'cli.py install'):
 #   --non-interactive  --ingress local|tailscale|cloudflare|both|ngrok  --host FQDN
 #   --port N  --tailscale-mode serve|funnel  --cloudflare-token-file PATH
-#   --cloudflare-tunnel-id ID  --no-service  --no-autostart  --source DIR
+#   --cloudflare-tunnel-id ID  --cloudflare-config YAML  --no-service  --no-autostart  --source DIR
+#   --enable-linger  --tailscale-sudo  --install-agent-browser  --install-browser-engine
 #   --ngrok-config PATH  --settings-file PATH  --yes  --allow-root
 # Environment:
 #   LOOPBACK_VERSION   release tag for the one-line install (default: latest)
@@ -20,7 +21,7 @@
 set -Eeuo pipefail
 
 REPO="p5n-n3t/loopback"
-SCRIPT_PATH="${BASH_SOURCE[0]:-$0}"
+SCRIPT_PATH="${BASH_SOURCE[0]:-}"
 ROOT=""
 if [ -n "$SCRIPT_PATH" ] && [ -f "$SCRIPT_PATH" ]; then
   ROOT="$(cd "$(dirname "$SCRIPT_PATH")" && pwd)"
@@ -46,6 +47,7 @@ EOF
 }
 
 die(){ printf '✗ %s\n' "$*" >&2; exit 1; }
+usage_error(){ printf '✗ %s\n' "$*" >&2; exit 2; }
 ok(){ printf '✓ %s\n' "$*"; }
 warn(){ printf '! %s\n' "$*" >&2; }
 info(){ printf '%s%s%s\n' "$CYAN" "$*" "$RESET"; }
@@ -61,23 +63,42 @@ while [ $i -lt ${#ARGS[@]} ]; do
     -y|--yes) YES=1 ;;
     --non-interactive) NONINTERACTIVE=1 ;;
     --allow-root) ALLOW_ROOT=1 ;;
-    --ingress) i=$((i+1)); INGRESS="${ARGS[$i]:-}" ;;
-    --ingress=*) INGRESS="${a#*=}" ;;
+    --ingress) i=$((i+1)); INGRESS="${ARGS[$i]:-}"; [ -n "$INGRESS" ] || usage_error "--ingress needs a value" ;;
+    --ingress=*) INGRESS="${a#*=}"; [ -n "$INGRESS" ] || usage_error "--ingress needs a value" ;;
     --source|--source=*) HAS_SOURCE=1 ;;
     -h|--help)
-      sed -n '2,19p' "$SCRIPT_PATH" 2>/dev/null | sed 's/^# \{0,1\}//' || true
+      if [ -n "$ROOT" ]; then
+        sed -n '2,20p' "$SCRIPT_PATH" | sed 's/^# \{0,1\}//'
+      else
+        echo "Loopback installer [--ingress local|tailscale|cloudflare|both|ngrok] [--host FQDN] [--non-interactive] [--yes]"
+      fi
       exit 0 ;;
   esac
   i=$((i+1))
 done
 
+# Keep a piped installer script separate from its interactive input. Do not
+# consume the next line of the shell program as a user's answer.
+TTY_FD=0
+if [ "$NONINTERACTIVE" = 0 ] && ! [ -t 0 ]; then
+  if { exec 3<>/dev/tty; } 2>/dev/null; then
+    TTY_FD=3
+  else
+    NONINTERACTIVE=1
+    ARGS+=(--non-interactive)
+  fi
+fi
+if [ "$NONINTERACTIVE" = 1 ]; then
+  exec 3</dev/null
+  TTY_FD=3
+fi
+
 ask(){ # ask "question" -> 0 for yes
   [ "$YES" = 1 ] && return 0
   [ "$NONINTERACTIVE" = 1 ] && return 1
-  [ -r /dev/tty ] || return 1
   local ans
-  printf '%s [y/N] ' "$1" > /dev/tty
-  read -r ans < /dev/tty || return 1
+  printf '%s [y/N] ' "$1" >&2
+  IFS= read -r ans <&"$TTY_FD" || return 1
   case "$ans" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
 }
 
@@ -99,13 +120,32 @@ if [ "$(id -u)" = 0 ]; then
   SUDO=""
 elif have sudo; then
   SUDO="sudo"
+  if [ "$NONINTERACTIVE" = 1 ]; then SUDO="sudo -n"; fi
 elif have doas; then
   SUDO="doas"
+  if [ "$NONINTERACTIVE" = 1 ]; then SUDO="doas -n"; fi
 else
   SUDO=""
 fi
 
 # ------------------------------------------------------------------ platform
+if [ -z "$INGRESS" ] && [ "$NONINTERACTIVE" = 0 ]; then
+  printf '%s\n' "Choose how clients should reach Loopback." \
+    "  1) Local only (default)" "  2) Tailscale Serve (private)" \
+    "  3) Cloudflare Tunnel (public hostname)" "  4) Both Cloudflare and Tailscale" \
+    "  5) ngrok (public hostname with existing configuration)"
+  printf '> '
+  IFS= read -r choice <&"$TTY_FD" || usage_error "Installation cancelled before provisioning."
+  case "${choice:-1}" in
+    1) INGRESS=local ;; 2) INGRESS=tailscale ;; 3) INGRESS=cloudflare ;;
+    4) INGRESS=both ;; 5) INGRESS=ngrok ;; *) INGRESS="$choice" ;;
+  esac
+  ARGS+=(--ingress "$INGRESS")
+fi
+case "$INGRESS" in
+  ""|local|tailscale|cloudflare|both|ngrok) ;;
+  *) usage_error "Choose local, tailscale, cloudflare, both or ngrok" ;;
+esac
 OS="$(uname -s)"
 ARCH="$(uname -m)"
 DISTRO=""; DISTRO_LIKE=""
@@ -141,7 +181,7 @@ pkg_install(){ # pkg_install pkg... (uses the detected package manager, asks fir
     return 1
   fi
   if ask "Run: ${cmd# } ?"; then
-    sh -c "$cmd"
+    sh -c "$cmd" <&"$TTY_FD"
   else
     warn "skipped. Install manually: ${cmd# }"
     return 1
@@ -208,8 +248,13 @@ done
 ok "curl + tar available"
 
 sha256_check(){ # sha256_check SUMSFILE NAME (in current dir)
-  local line
-  line="$(grep " \*\{0,1\}$2\$" "$1" | head -n 1 || true)"
+  local line="" digest filename extra
+  while read -r digest filename extra || [ -n "${digest:-}" ]; do
+    if [ "$filename" = "$2" ] || [ "$filename" = "*$2" ]; then
+      [ -z "$line" ] && [ -z "$extra" ] && [[ "$digest" =~ ^[0-9a-fA-F]{64}$ ]] || return 1
+      line="$digest  $2"
+    fi
+  done < "$1"
   [ -n "$line" ] || { warn "no checksum for $2 in $1"; return 1; }
   if have sha256sum; then
     printf '%s\n' "$line" | sha256sum -c - >/dev/null
@@ -228,17 +273,18 @@ trap cleanup EXIT
 if [ -z "$ROOT" ] || [ ! -f "$ROOT/runtime/cli.py" ]; then
   TAG="${LOOPBACK_VERSION:-}"
   if [ -z "$TAG" ]; then
-    TAG="$(curl -fsSL -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO/releases/latest" \
-      | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+    TAG="$(curl --proto '=https' --proto-redir '=https' -fsSL -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$REPO/releases/latest" \
+      | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | sed -n '1p')" || TAG=""
     [ -n "$TAG" ] || die "could not determine the latest release (set LOOPBACK_VERSION=4.0.0)"
   fi
   case "$TAG" in v*) ;; *) TAG="v$TAG" ;; esac
+  [[ "$TAG" =~ ^v[0-9]+([.][0-9]+){1,3}([+-][a-zA-Z0-9.-]+)?$ ]] || die "invalid release tag"
   TMPDIR_LB="$(mktemp -d 2>/dev/null || mktemp -d -t loopback)"
   base="https://github.com/$REPO/releases/download/$TAG"
   info "Downloading Loopback $TAG..."
   ( cd "$TMPDIR_LB" \
-    && curl -fsSL -o "loopback-$TAG.tar.gz" "$base/loopback-$TAG.tar.gz" \
-    && curl -fsSL -o SHA256SUMS "$base/SHA256SUMS" ) || die "download failed from $base"
+    && curl --proto '=https' --proto-redir '=https' -fsSL -o "loopback-$TAG.tar.gz" "$base/loopback-$TAG.tar.gz" \
+    && curl --proto '=https' --proto-redir '=https' -fsSL -o SHA256SUMS "$base/SHA256SUMS" ) || die "download failed from $base"
   ( cd "$TMPDIR_LB" && sha256_check SHA256SUMS "loopback-$TAG.tar.gz" ) || die "checksum verification FAILED for loopback-$TAG.tar.gz"
   ok "verified loopback-$TAG.tar.gz (sha256)"
   tar -xzf "$TMPDIR_LB/loopback-$TAG.tar.gz" -C "$TMPDIR_LB"
@@ -257,72 +303,111 @@ cf_arch(){
   esac
 }
 
+# Pinned keys, signed package metadata and normal package-manager updates.
+# Existing files under /etc always win. Never replace another installation.
+install_apt_provider(){
+  local name=$1 uri=$2 suite=$3 keyurl=$4 expected=$5 key list tmp
+  [ "$PKG" = apt-get ] && { [ -n "$SUDO" ] || [ "$(id -u)" = 0 ]; } || return 1
+  if have apt-cache && apt-cache show "$name" >/dev/null 2>&1; then
+    pkg_install "$name" && have "$name"
+    return
+  fi
+  key="/usr/share/keyrings/loopback-$name.gpg"
+  list="/etc/apt/sources.list.d/loopback-$name.list"
+  if [ -e "$key" ] || [ -e "$list" ] || [ -L "$key" ] || [ -L "$list" ]; then
+    warn "Existing repository files found. Check $list and $key before retrying."
+    return 1
+  fi
+  ask "Add the signed $uri repository and install $name with apt?" || return 1
+  tmp="$(mktemp -d)" || return 1
+  if ! curl --proto '=https' --proto-redir '=https' --max-time 60 -fsSL -o "$tmp/key" "$keyurl" ||
+     ! printf '%s  %s\n' "$expected" "$tmp/key" | sha256sum -c - >/dev/null; then
+    rm -rf "$tmp"; warn "Cannot verify the published $name signing key. Nothing added."; return 1
+  fi
+  printf 'deb [signed-by=%s] %s %s main\n' "$key" "$uri" "$suite" > "$tmp/list"
+  if ! $SUDO install -m 0644 "$tmp/key" "$key"; then rm -rf "$tmp"; return 1; fi
+  if ! $SUDO install -m 0644 "$tmp/list" "$list"; then
+    $SUDO rm -f -- "$key"; rm -rf "$tmp"; return 1
+  fi
+  rm -rf "$tmp"
+  if $SUDO apt-get update -qq <&"$TTY_FD" && $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y "$name" <&"$TTY_FD" && have "$name"; then
+    return 0
+  fi
+  warn "Package setup failed. Removing only the new repository and key."
+  $SUDO rm -f -- "$list" "$key"
+  return 1
+}
+
 install_cloudflared(){
   have cloudflared && { ok "cloudflared present"; return 0; }
   if [ "$OS" = Darwin ]; then
-    have brew && pkg_install cloudflared && return 0
-    warn "install cloudflared: brew install cloudflared"; return 1
+    have brew && pkg_install cloudflared && have cloudflared && return 0
+    warn "Install cloudflared with Homebrew and rerun."; return 1
   fi
   case "$PKG" in
     apt-get)
-      if ask "Add Cloudflare's apt repository (pkg.cloudflare.com) and install cloudflared?"; then
-        $SUDO mkdir -p -m 0755 /usr/share/keyrings
-        curl -fsSL https://pkg.cloudflare.com/cloudflare-main.gpg | $SUDO tee /usr/share/keyrings/cloudflare-main.gpg >/dev/null
-        echo 'deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared any main' \
-          | $SUDO tee /etc/apt/sources.list.d/cloudflared.list >/dev/null
-        $SUDO apt-get update -qq && $SUDO apt-get install -y cloudflared && return 0
-      fi ;;
-    dnf|yum)
-      if ask "Add Cloudflare's rpm repository (pkg.cloudflare.com) and install cloudflared?"; then
-        curl -fsSL https://pkg.cloudflare.com/cloudflared.repo | $SUDO tee /etc/yum.repos.d/cloudflared.repo >/dev/null
-        $SUDO "$PKG" install -y cloudflared && return 0
-      fi ;;
-    pacman) pkg_install cloudflared && return 0 ;;
+      install_apt_provider cloudflared https://pkg.cloudflare.com/cloudflared any \
+        https://pkg.cloudflare.com/cloudflare-main.gpg 1bd95f4082b320d541bee351560fc2765aa9f9cd8efa4c9e32135e63f252721d && return 0 ;;
+    dnf|yum|pacman) pkg_install cloudflared && have cloudflared && return 0 ;;
   esac
-  local arch url dest
+  local arch url dest tmp expected version=2026.12.2
   arch="$(cf_arch)"
-  [ -n "$arch" ] || { warn "no cloudflared binary for $ARCH; install it manually"; return 1; }
-  ask "Download the cloudflared release binary from GitHub into ~/.local/bin?" || { warn "cloudflared not installed"; return 1; }
-  url="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-$arch"
+  case "$arch" in
+    amd64) expected=758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2 ;;
+    arm64) expected=4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947 ;;
+    arm) expected=e175a36a85d351d0eb2078bd1f7b7b1ce65330644ab85ce30849244f4eb60010 ;;
+    386) expected=ebd67ce26bd6853563b4c1d54ab08f9a48dae125a5de07fd3274c9e1dccc85a2 ;;
+    *) warn "No verified binary for $ARCH. Install cloudflared manually."; return 1 ;;
+  esac
   dest="$HOME/.local/bin/cloudflared"
-  mkdir -p "$HOME/.local/bin"
-  curl -fsSL -o "$dest.download" "$url" || { warn "cloudflared download failed"; rm -f "$dest.download"; return 1; }
-  if curl -fsSL -o "$dest.sha256" "$url.sha256" 2>/dev/null; then
-    expected="$(awk '{print $1}' "$dest.sha256")"
-    actual="$( (sha256sum "$dest.download" 2>/dev/null || shasum -a 256 "$dest.download") | awk '{print $1}')"
-    rm -f "$dest.sha256"
-    if [ "$expected" != "$actual" ]; then
-      rm -f "$dest.download"; warn "cloudflared checksum mismatch; not installed"; return 1
-    fi
-    ok "cloudflared checksum verified"
-  else
-    warn "cloudflared publishes no .sha256 for this asset; verify it against the release notes:"
-    warn "  $( (sha256sum "$dest.download" 2>/dev/null || shasum -a 256 "$dest.download") | awk '{print $1}')  cloudflared-linux-$arch"
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    if [ -x "$dest" ]; then export PATH="$HOME/.local/bin:$PATH"; return 0; fi
+    warn "Existing $dest left unchanged"; return 1
   fi
-  chmod 755 "$dest.download" && mv -f "$dest.download" "$dest"
+  ask "Install cloudflared $version from GitHub in ~/.local/bin after SHA-256 verification?" || return 1
+  url="https://github.com/cloudflare/cloudflared/releases/download/$version/cloudflared-linux-$arch"
+  mkdir -p "$HOME/.local/bin" || return 1
+  tmp="$(mktemp "$HOME/.local/bin/.cloudflared.XXXXXXXX")" || return 1
+  if ! curl --proto '=https' --proto-redir '=https' --max-time 240 -fsSL -o "$tmp" "$url" ||
+     ! printf '%s  %s\n' "$expected" "$tmp" | sha256sum -c - >/dev/null ||
+     ! chmod 0755 "$tmp" || ! mv "$tmp" "$dest"; then
+    rm -f "$tmp"; warn "Cloudflare binary download or SHA-256 verification failed"; return 1
+  fi
   export PATH="$HOME/.local/bin:$PATH"
-  ok "cloudflared installed to $dest"
+  ok "cloudflared $version verified and installed in $dest"
 }
 
 install_tailscale(){
   have tailscale && { ok "tailscale present"; return 0; }
-  if [ "$OS" = Darwin ]; then
-    warn "install Tailscale from https://tailscale.com/download/mac (or: brew install --cask tailscale), then rerun"
-    return 1
+  if [ "$PKG" = apt-get ]; then
+    local distro suite
+    distro="$(. /etc/os-release && printf '%s' "$ID")"
+    suite="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME:-}")"
+    case "$distro/$suite" in
+      ubuntu/jammy|ubuntu/noble|ubuntu/resolute|debian/bookworm|debian/trixie) ;;
+      *) warn "Install Tailscale for $DISTRO from https://pkgs.tailscale.com/stable/"; return 1 ;;
+    esac
+    install_apt_provider tailscale "https://pkgs.tailscale.com/stable/$distro" "$suite" \
+      "https://pkgs.tailscale.com/stable/$distro/$suite.noarmor.gpg" \
+      3e03dacf222698c60b8e2f990b809ca1b3e104de127767864284e6c228f1fb39 && return 0
   fi
-  if ask "Install Tailscale with its official script (curl -fsSL https://tailscale.com/install.sh | sh)?"; then
-    curl -fsSL https://tailscale.com/install.sh | sh && return 0
-  fi
-  warn "tailscale not installed; Loopback will be configured local-only until you enable Tailscale in the dashboard"
+  warn "Tailscale unavailable. Install it from https://tailscale.com/download and rerun."
   return 1
 }
 
 case "$INGRESS" in
-  cloudflare) install_cloudflared || true ;;
-  tailscale) install_tailscale || true ;;
-  both) install_cloudflared || true; install_tailscale || true ;;
+  cloudflare|both) install_cloudflared || warn "Cloudflare unavailable. The local installation can continue, tunnel readiness is unknown." ;;
+esac
+case "$INGRESS" in
+  tailscale|both) install_tailscale || warn "Tailscale unavailable. The local installation can continue, tailnet readiness is unknown." ;;
   ngrok) have ngrok || warn "Install the official ngrok agent and configure its v3 credentials file before public setup" ;;
 esac
+if [ "$NONINTERACTIVE" = 0 ] && [ "$YES" = 0 ] && [ "$PKG" = apt-get ] &&
+   [ -n "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ] &&
+   { ! have xdotool || ! have wmctrl || ! have scrot; }; then
+  info "Optional X11 desktop tools. This does not grant desktop access or change policy."
+  pkg_install xdotool wmctrl scrot || warn "Desktop dependencies remain optional."
+fi
 
 # ------------------------------------------------------------------ hand over to the Python installer
 info "Running the Loopback installer..."
@@ -330,7 +415,7 @@ EXTRA=()
 [ "$HAS_SOURCE" = 1 ] || EXTRA=(--source "$ROOT")
 set +e
 # ${arr[@]+"${arr[@]}"} keeps empty arrays safe under 'set -u' on bash 3.2 (macOS).
-"$PY" "$ROOT/runtime/cli.py" install ${ARGS[@]+"${ARGS[@]}"} ${EXTRA[@]+"${EXTRA[@]}"}
+"$PY" "$ROOT/runtime/cli.py" install ${ARGS[@]+"${ARGS[@]}"} ${EXTRA[@]+"${EXTRA[@]}"} <&"$TTY_FD"
 rc=$?
 set -e
 exit $rc

@@ -14,6 +14,7 @@ import ipaddress
 import json
 import socket
 import urllib.parse
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -40,18 +41,26 @@ NO_STORE = {"Cache-Control": "no-store", "Pragma": "no-cache"}
 
 # --------------------------------------------------------------------------- helpers
 def client_ip(request: Request) -> str:
-    fwd = request.headers.get("x-forwarded-for")
-    if fwd and request.client and request.client.host in {"127.0.0.1", "::1"}:
-        return fwd.split(",")[0].strip()[:64]
-    return (request.client.host if request.client else "unknown")[:64]
+    peer = request.client.host if request.client else "unknown"
+    if peer in {"127.0.0.1", "::1"}:
+        # A configured loopback proxy supplies a rate-limit hint. It is not an
+        # authenticated machine or principal identity.
+        candidates = (request.headers.get("cf-connecting-ip", ""),
+                      request.headers.get("x-forwarded-for", "").split(",")[0])
+        for candidate in candidates:
+            try:
+                return str(ipaddress.ip_address(candidate.strip()))
+            except ValueError:
+                continue
+    return peer[:64]
 
 
 def request_base(ctx: AppContext, request: Request) -> str:
     """Pick the issuer/base URL matching the Host header, falling back to primary."""
-    host = (request.headers.get("host") or "").split(",")[0].strip().lower()
+    host = (request.headers.get("host") or "").strip().lower()
     for base in ctx.auth.base_urls:
         parsed = urllib.parse.urlparse(base)
-        if parsed.netloc == host or parsed.hostname == host.split(":")[0] and parsed.port is None and ":" not in host:
+        if parsed.netloc == host or (parsed.scheme == "https" and parsed.port is None and host == f"{parsed.netloc}:443"):
             return base
     return ctx.auth.base_urls[0]
 
@@ -133,12 +142,14 @@ button.secondary{background:transparent;color:var(--muted);border-color:var(--li
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
 """
 
-BRAND_SYMBOL = "https://lightsprint-image-uploads.s3.us-east-1.amazonaws.com/uploads/images/2026-10-28/NkkqcpcALQ_FMecD2aRwM.png"
-BRAND_WORDMARK = "https://lightsprint-image-uploads.s3.us-east-1.amazonaws.com/uploads/images/2026-10-28/JakyxEgh4K-gr9TRB4VkN.png"
+BRAND_SYMBOL = "/admin/static/loopback-symbol.png"
+BRAND_WORDMARK = "/admin/static/loopback-wordmark.png"
 
 
 def _brand(context: str = "") -> str:
     ctx = f'<span class="ctx">{html.escape(context)}</span>' if context else ""
+    if not (Path(__file__).resolve().parent / "static" / "loopback-wordmark.png").is_file():
+        return f'<div class="brand" data-testid="brand"><strong>Loopback</strong>{ctx}</div>'
     return (f'<div class="brand" data-testid="brand"><img class="symbol" src="{BRAND_SYMBOL}" alt="" width="36" height="36">'
             f'<img class="wordmark" src="{BRAND_WORDMARK}" alt="Loopback" height="32">{ctx}</div>')
 
@@ -157,7 +168,8 @@ def render_worker_connection(name: str, endpoint: str) -> str:
 <a href="/admin/logout">Sign out</a>""")
 
 
-def render_login(host: str, error: str = "", next_path: str = "/admin", password_set: bool = True) -> str:
+def render_login(host: str, error: str = "", next_path: str = "/admin", password_set: bool = True,
+                 provider: str = "Dashboard") -> str:
     err = f'<div class="err">{html.escape(error)}</div>' if error else ""
     hint = ("Sign in with your dashboard username and password. Older installations can leave the username empty until they set one. Use the machine token for recovery." if password_set
             else "No dashboard password is set yet. Run <code>loopback auth enroll</code> on this machine to open the one-time setup link, or sign in with the machine token for recovery.")
@@ -165,7 +177,7 @@ def render_login(host: str, error: str = "", next_path: str = "/admin", password
 <form method="post" action="/admin/login" autocomplete="off"><input type="hidden" name="next" value="{html.escape(next_path, quote=True)}">
 <label for="username">Dashboard username</label><input id="username" name="username" autocomplete="username">
 <label for="credential">Password or machine token</label><input id="credential" type="password" name="credential" autocomplete="current-password" autofocus required>
-<button>Open dashboard</button></form><div class="small">Dashboard address: <code>{html.escape(host)}</code></div>""")
+<button>Open dashboard</button></form><div class="small"><b data-testid="endpoint-provider">{html.escape(provider)}</b> · <code>{html.escape(host)}</code></div>""")
 
 
 def render_enroll(error: str = "") -> str:
@@ -548,20 +560,20 @@ def routes(ctx: AppContext) -> list[Route]:
         return value if value.startswith("/admin") and "//" not in value else "/admin"
 
     async def login(request: Request) -> Response:
-        host = ctx.config.primary_host()
+        endpoint = ctx.config.dashboard_endpoint(request.headers.get("host", ""))
         if request.method == "GET":
-            return HTMLResponse(render_login(host, next_path=_safe_next(request.query_params.get("next", "/admin")),
+            return HTMLResponse(render_login(**endpoint, next_path=_safe_next(request.query_params.get("next", "/admin")),
                                              password_set=ctx.auth.has_password()), headers=NO_STORE)
         ip = client_ip(request)
         if ctx.auth.limiter.locked("login", ip):
-            return HTMLResponse(render_login(host, "Too many failed attempts. Try again in 15 minutes.", password_set=ctx.auth.has_password()), status_code=429, headers=NO_STORE)
+            return HTMLResponse(render_login(**endpoint, error="Too many failed attempts. Try again in 15 minutes.", password_set=ctx.auth.has_password()), status_code=429, headers=NO_STORE)
         form = await request.form()
         credential = str(form.get("credential") or form.get("token") or "")
         method = ctx.auth.verify_dashboard_login(str(form.get("username") or ""), credential)
         if not method:
             locked = ctx.auth.limiter.failure("login", ip)
             ctx.auth.record_event("login_failed", None, ip, {"locked": locked})
-            return HTMLResponse(render_login(host, "Invalid credential.", password_set=ctx.auth.has_password()), status_code=401, headers=NO_STORE)
+            return HTMLResponse(render_login(**endpoint, error="Invalid credential.", password_set=ctx.auth.has_password()), status_code=401, headers=NO_STORE)
         ctx.auth.limiter.success("login", ip)
         sid, _csrf = ctx.auth.create_session(user_agent=request.headers.get("user-agent", ""), ip=ip)
         ctx.auth.record_event("login", method, ip)
@@ -604,7 +616,8 @@ def routes(ctx: AppContext) -> list[Route]:
         if not session:
             return JSONResponse({"authenticated": False}, status_code=401, headers=NO_STORE)
         return JSONResponse({"authenticated": True, "csrf": session["csrf"], "expires_at": session["expires_at"],
-                             "password_set": ctx.auth.has_password()}, headers=NO_STORE)
+                             "password_set": ctx.auth.has_password(),
+                             "endpoint": ctx.config.dashboard_endpoint(request.headers.get("host", ""))}, headers=NO_STORE)
 
     return [
         Route("/.well-known/oauth-protected-resource", prm, methods=["GET"]),

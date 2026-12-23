@@ -56,7 +56,8 @@ class DashboardTests(unittest.TestCase):
             self.assertNotIn("class AuthStore", r.text, bad)
             if "%2" in bad or ".hidden" in bad or bad.endswith(".py") and ".." not in bad:
                 self.assertIn(r.status_code, {400, 404}, bad)
-        total = sum(len(self.c.get(f"/admin/static/{n}").content) for n in ("index.html", "app.css", "app.js", "topology.js", "dotrix.js"))
+        total = sum(len(self.c.get(f"/admin/static/{n}").content) for n in ("index.html", "app.css", "app.js", "topology.js", "dotrix.js",
+                                                                                 "loopback-symbol.png", "loopback-wordmark.png"))
         self.assertLess(total, 256 * 1024, "dashboard bundle must stay small")
 
     def test_login_page_mentions_enrollment_when_no_password(self):
@@ -64,6 +65,71 @@ class DashboardTests(unittest.TestCase):
         self.assertEqual(r.status_code, 200)
         self.assertIn("loopback auth enroll", r.text)
         self.assertNotIn("loopback_token", r.text)  # no credential in query strings anywhere
+
+
+
+
+class DashboardEndpointTests(unittest.TestCase):
+    def test_tailscale_nonstandard_port_is_the_same_in_login_oauth_cli_and_mcp(self):
+        from pathlib import Path
+        import cli
+        host = "lab.tail.example:8443"
+        base = "https://" + host
+        config = fresh_config_dir(ingress={
+            "cloudflare": {"enabled": True, "hostname": "edge.example.test"},
+            "tailscale": {"enabled": True, "dns_name": "lab.tail.example.", "mode": "serve", "https_port": 8443},
+        })
+        server = load_server()
+        self.assertIn(base + "/mcp", cli.urls(Path(config))["public"])
+        self.assertIn(base + "/mcp", server.CTX.config.resource_uris())
+        self.assertIn(base, server._allowed_origins())
+        self.assertNotIn("https://lab.tail.example", server._allowed_origins())
+        with TestClient(server.app, base_url=base) as client:
+            self.assertIn(f"<code>{host}</code>", client.get("/admin/login").text)
+            self.assertIn('data-testid="endpoint-provider">Tailscale Serve<', client.get("/admin/login").text)
+            self.assertEqual(client.get("/.well-known/oauth-authorization-server").json()["issuer"], base)
+            self.assertEqual(client.get("/.well-known/oauth-protected-resource/mcp").json()["resource"], base + "/mcp")
+            self.assertIn(base + "/.well-known/oauth-protected-resource/mcp", client.get("/mcp").headers["www-authenticate"])
+            client.post("/admin/login", data={"credential": server.AUTH.machine_token})
+            self.assertEqual(client.get("/api/admin/session").json()["endpoint"]["host"], host)
+
+    def test_active_provider_matches_login_and_authenticated_shell(self):
+        fresh_config_dir(ingress={
+            "cloudflare": {"enabled": True, "hostname": "edge.example.test"},
+            "tailscale": {"enabled": True, "dns_name": "lab.tail.example.", "mode": "serve"},
+            "ngrok": {"enabled": True, "hostname": "other.example.test"},
+        })
+        server = load_server()
+        with TestClient(server.app) as client:
+            for host, provider in (("edge.example.test", "Cloudflare"), ("lab.tail.example", "Tailscale Serve"),
+                               ("other.example.test", "ngrok"), ("127.0.0.1:2026", "Local")):
+                client.base_url = ("http://" if provider == "Local" else "https://") + host
+                client.cookies.clear()
+                with self.subTest(host=host):
+                    for response in (client.get("/admin/login"), client.post("/admin/login", data={"credential": "wrong"})):
+                        self.assertIn(f'data-testid="endpoint-provider">{provider}<', response.text)
+                        self.assertIn(f"<code>{host}</code>", response.text)
+                        self.assertNotIn("other.example.test", response.text if provider != "ngrok" else "")
+                    response = client.post("/admin/login", data={"credential": server.AUTH.machine_token})
+                    self.assertEqual(response.status_code, 200)
+                    self.assertIn(f'data-host="{host}"', response.text)
+                    self.assertIn(f'data-testid="endpoint-provider">{provider}<', response.text)
+                    info = client.get("/api/admin/session").json()
+                    self.assertEqual(info["endpoint"], {"provider": provider, "host": host})
+
+    def test_untrusted_headers_and_disabled_ingress_do_not_label_the_dashboard(self):
+        fresh_config_dir(ingress={"cloudflare": {"enabled": False, "hostname": "retired.example.test"},
+                                  "tailscale": {"enabled": True, "mode": "funnel", "dns_name": "lab.tail.example"}})
+        server = load_server()
+        config = server.CTX.config
+        self.assertEqual(config.dashboard_endpoint("LAB.tail.example:443")["provider"], "Tailscale Funnel")
+        for host in ("retired.example.test", "untrusted.example", "lab.tail.example.evil", "user@lab.tail.example",
+                     "lab.tail.example:5555", "lab.tail.example,evil.example", "<script>"):
+            self.assertEqual(config.dashboard_endpoint(host)["provider"], "Unrecognized")
+        with TestClient(server.app, base_url="http://localhost:2026") as client:
+            page = client.get("/admin/login", headers={"X-Forwarded-Host": "lab.tail.example"}).text
+            self.assertIn("<code>localhost:2026</code>", page)
+            self.assertNotIn("lab.tail.example", page)
 
 
 if __name__ == "__main__":

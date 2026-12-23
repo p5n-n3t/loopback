@@ -18,3 +18,4 @@ Start with [Installation](INSTALL.md) for your operating system, then use [Usage
 | Diagnose or recover | [Dashboard](DASHBOARD.md), [execution traces](EXECUTION-TRACES.md), [troubleshooting](TROUBLESHOOTING.md), [recovery](RECOVERY.md) |
 | Build an integration | [MCP tools](TOOLS.md), [admin API](ADMIN-API.md), [discovery API](DISCOVERY-API.md), [agent skills](SKILLS.md), [plugin packaging](PLUGIN.md) |
 | Work on Loopback | [Architecture](ARCHITECTURE.md), [installer internals](INSTALLER.md), [release process](RELEASING.md), [changelog](../CHANGELOG.md) |
+| Review the integration | [Architecture and topology](INTEGRATION-ARCHITECTURE.md), [operations](INTEGRATED-OPERATIONS.md), [dashboard acceptance](reports/UI-ACCEPTANCE.md), [Oracle ARM acceptance](reports/ORACLE-ARM-INSTALL-REPORT.md), [benchmarks](reports/INTEGRATION-BENCHMARKS.md), [reuse decisions](REUSE-DECISIONS.md), [acceptance matrix](reports/ACCEPTANCE-MATRIX.md) |

@@ -7,6 +7,7 @@ upstream safety rule by itself. No request arguments or tool output are stored.
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import sqlite3
@@ -27,6 +28,10 @@ _STAGES = {
     "ssh_dispatch_attempted", "completed", "nonzero_exit", "ssh_exit_255", "timed_out",
     "execution_error", "handler_not_observed", "unknown_remote_state", "cancelled", "client_reported",
 }
+_RECEIPT_RE = re.compile(r"^[0-9a-fA-F-]{8,64}$")
+_LEGACY_TERMINAL = frozenset({
+    "completed", "nonzero_exit", "ssh_exit_255", "timed_out", "execution_error", "cancelled",
+})
 _DETAIL_KEYS = {"returncode", "duration_ms", "http_status", "required_scope", "error_type", "approval_id", "timeout_seconds"}
 _CLIENT_OUTCOMES = {"safety_block", "transport_error", "tool_error", "client_error", "completed", "cancelled"}
 
@@ -93,11 +98,12 @@ class TraceStore:
             return out
         for key in _DETAIL_KEYS:
             value = detail.get(key)
-            if key in {"returncode", "duration_ms", "http_status"} and isinstance(value, int):
-                out[key] = value
-            elif key == "timeout_seconds" and isinstance(value, (int, float)):
+            if key in {"returncode", "duration_ms", "http_status"} and type(value) is int:
+                if -(2**31) <= value < 2**31 and (key == "returncode" or value >= 0):
+                    out[key] = value
+            elif key == "timeout_seconds" and (type(value) is int or (type(value) is float and math.isfinite(value))):
                 out[key] = max(1, min(int(value), 86460))
-            elif key in {"required_scope", "error_type"} and isinstance(value, str) and len(value) <= 100:
+            elif key in {"required_scope", "error_type"} and isinstance(value, str) and len(value) <= 100 and _ID_RE.fullmatch(value):
                 out[key] = value
             # Approval IDs are correlation identifiers, but still keep a tight alphabet.
             elif key == "approval_id" and isinstance(value, str) and _ID_RE.fullmatch(value):
@@ -139,7 +145,7 @@ class TraceStore:
 
         With no valid client correlation this creates an independent gateway trace.
         """
-        if not isinstance(receipt_id, str) or not re.fullmatch(r"[0-9a-fA-F-]{8,64}", receipt_id):
+        if not isinstance(receipt_id, str) or not _RECEIPT_RE.fullmatch(receipt_id):
             return None
         now = time.time()
         safe_tool, safe_target = self._valid_tool(tool), self._valid_target(target)
@@ -161,7 +167,7 @@ class TraceStore:
                 attached_id = uuid.uuid4().hex
                 db.execute("INSERT INTO operation_traces(trace_id,owner,tool,target,client,created_at,deadline_at,gateway_seen_at,receipt_id,correlation_status,state,source) "
                            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-                           (attached_id, owner or "unknown", safe_tool, safe_target, "gateway", now, now, now,
+                           (attached_id, owner or "unknown", safe_tool, safe_target, "gateway", now, now + 60, now,
                             receipt_id, "unmatched_client_id" if trace_id else "gateway_only", "gateway_observed", "gateway"))
             else:
                 db.execute("UPDATE operation_traces SET gateway_seen_at=?,receipt_id=?,correlation_status=?,state=? WHERE trace_id=?",
@@ -416,54 +422,95 @@ class TraceStore:
         return "\n".join(lines)
 
     def backfill_ssh_receipts(self, audit_store) -> int:
-        """Idempotently import legacy SSH receipt rows without command arguments/output."""
-        # Read all receipt records; AuditStore.recent is intentionally capped.
-        # The source audit store itself prunes to a configured maximum row count.
-        with self._connect() as source:
-            raw_rows = source.execute("SELECT id,ts,tool,status,duration_ms,target,detail,principal FROM audit_events "
-                                      "WHERE tool='ssh_execute' AND detail IS NOT NULL "
-                                      "AND instr(detail,'receipt_id')>0 ORDER BY id ASC").fetchall()
-        rows = []
-        for raw in raw_rows:
-            try:
-                detail = json.loads(raw["detail"] or "{}")
-            except json.JSONDecodeError:
-                continue
-            if detail.get("receipt_id"):
-                rows.append({**dict(raw), "detail": detail})
+        """Import only new legacy receipts, advancing the cursor in the same transaction.
+
+        The audit table uses an autoincrement key. Limit by rows, not by key
+        distance, so pruning a large prefix never produces empty write batches.
+        """
+        with self._connect() as db:
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS ssh_import_cursor"
+                "(k INTEGER PRIMARY KEY, last_id INTEGER NOT NULL DEFAULT 0)"
+            )
+            db.execute("INSERT OR IGNORE INTO ssh_import_cursor VALUES(1,0)")
+            max_id: int = db.execute("SELECT MAX(id) FROM audit_events").fetchone()[0] or 0
         added = 0
-        for event in rows:
-            receipt = event["detail"].get("receipt_id")
-            owner = event.get("principal") or "legacy:unknown"
-            tool = "ssh_execute"
-            target = event.get("target")
+        while True:
             with self._lock, self._connect() as db:
                 db.execute("BEGIN IMMEDIATE")
-                trace = db.execute("SELECT trace_id FROM operation_traces WHERE receipt_id=?", (receipt,)).fetchone()
-                if not trace:
-                    trace_id = uuid.uuid4().hex
-                    ts = float(event["ts"])
-                    db.execute("INSERT INTO operation_traces(trace_id,owner,tool,target,client,created_at,deadline_at,gateway_seen_at,receipt_id,correlation_status,state,returncode,duration_ms,source) "
-                               "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                               (trace_id, owner, tool, self._valid_target(target), "legacy_import", ts, ts, ts, receipt,
-                                "legacy_import", event["status"], event["detail"].get("returncode"), event.get("duration_ms"), "legacy"))
-                    added += 1
-                else:
-                    trace_id = str(trace["trace_id"])
-                    is_live = db.execute("SELECT source FROM operation_traces WHERE trace_id=?", (trace_id,)).fetchone()["source"] != "legacy"
-                    if is_live:
-                        # The new recorder already owns this receipt; avoid
-                        # duplicating its events on every startup.
+                cur: int = db.execute(
+                    "SELECT last_id FROM ssh_import_cursor WHERE k=1"
+                ).fetchone()[0]
+                if cur >= max_id:
+                    return added
+                rows = db.execute(
+                    "SELECT id,ts,status,duration_ms,target,detail,principal FROM audit_events "
+                    "WHERE id>? AND id<=? AND tool='ssh_execute' AND length(detail)<=4096 "
+                    "ORDER BY id LIMIT 256", (cur, max_id),
+                ).fetchall()
+                end = rows[-1]["id"] if len(rows) == 256 else max_id
+                for raw in rows:
+                    raw_det: str = raw["detail"] or ""
+                    if not isinstance(raw_det, str) or len(raw_det) > 4096:
                         continue
-                # Event IDs are not reused; dupe import is avoided by event stage+timestamp uniqueness check.
-                exists = db.execute("SELECT 1 FROM operation_trace_events WHERE trace_id=? AND stage=? AND ts=?",
-                                    (trace_id, event["status"], float(event["ts"]))).fetchone()
-                if not exists:
-                    self._event(db, trace_id, event["status"], {"returncode": event["detail"].get("returncode"),
-                                                                  "duration_ms": event.get("duration_ms")}, float(event["ts"]))
-                db.execute("UPDATE operation_traces SET state=?,returncode=COALESCE(?,returncode),duration_ms=COALESCE(?,duration_ms) WHERE trace_id=?",
-                           (event["status"], event["detail"].get("returncode"), event.get("duration_ms"), trace_id))
-        return added
+                    try:
+                        det = json.loads(raw_det or "{}")
+                    except (ValueError, RecursionError):
+                        continue
+                    if not isinstance(det, dict):
+                        continue
+                    receipt = det.get("receipt_id")
+                    if not (isinstance(receipt, str) and _RECEIPT_RE.fullmatch(receipt)):
+                        continue
+                    stage: str = raw["status"]
+                    if stage not in _STAGES:
+                        continue
+                    owner = str(raw["principal"] or "legacy:unknown")
+                    target = self._valid_target(raw["target"])
+                    ts = raw["ts"]
+                    if not isinstance(ts, (int, float)) or not 0 < ts < 253402300800:
+                        continue
+                    sd = self._safe_detail(
+                        {"returncode": det.get("returncode"), "duration_ms": raw["duration_ms"]}
+                    )
+                    existing = db.execute(
+                        "SELECT trace_id,owner,target,source,state FROM operation_traces "
+                        "WHERE receipt_id=?", (receipt,)
+                    ).fetchone()
+                    if existing is None:
+                        tid = uuid.uuid4().hex
+                        db.execute(
+                            "INSERT INTO operation_traces(trace_id,owner,tool,target,client,"
+                            "created_at,deadline_at,gateway_seen_at,receipt_id,"
+                            "correlation_status,state,returncode,duration_ms,source)"
+                            " VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (tid, owner, "ssh_execute", target, "legacy_import",
+                             ts, ts, ts, receipt, "legacy_import", stage,
+                             sd.get("returncode"), sd.get("duration_ms"), "legacy"),
+                        )
+                        added += 1
+                    else:
+                        tid = str(existing["trace_id"])
+                        if (existing["source"] != "legacy"
+                                or existing["owner"] != owner
+                                or existing["target"] != target):
+                            continue
+                        if existing["state"] not in _LEGACY_TERMINAL:
+                            db.execute(
+                                "UPDATE operation_traces SET state=?,"
+                                "returncode=COALESCE(?,returncode),"
+                                "duration_ms=COALESCE(?,duration_ms) WHERE trace_id=?",
+                                (stage, sd.get("returncode"), sd.get("duration_ms"), tid),
+                            )
+                    if not db.execute(
+                        "SELECT 1 FROM operation_trace_events"
+                        " WHERE trace_id=? AND stage=? AND ts=?",
+                        (tid, stage, ts),
+                    ).fetchone():
+                        self._event(db, tid, stage, sd, ts)
+                db.execute("UPDATE ssh_import_cursor SET last_id=? WHERE k=1", (end,))
+                if end >= max_id:
+                    return added
 
     def prune(self, retention_days: int = 180, max_rows: int = 100_000) -> int:
         """Bound persisted trace history while retaining recent unresolved incidents."""

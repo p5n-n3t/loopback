@@ -1,0 +1,105 @@
+{
+  "schema_version": 1,
+  "candidate_commit": "e5996d2466c1ce7ac055a2a8428864cf68b54d1f",
+  "runtime_tree": "08080ed184c9dbc4702fa6012019a30e15fbcb6c",
+  "version": "4.1.0",
+  "date": "2026-12-22",
+  "runs": [
+    {
+      "id": "python-410-final",
+      "verdict": "PASS",
+      "log_sha256": "ba76c64e992c02a49441bc1390b25ef181e48eb6c035fe400e40f12fa2a1e22c"
+    },
+    {
+      "id": "mcp-js-410-final",
+      "verdict": "PASS",
+      "log_sha256": "3e3f7e71917cc4c1a583595aca42dbe26a12764f6d231418a726d1880562295a"
+    },
+    {
+      "id": "ui-version-410-full",
+      "verdict": "PASS",
+      "log_sha256": "f9669e9c78f9eb9f7f8c62815bb803685dbbb63906d77c95e15acac9104c9d84"
+    },
+    {
+      "id": "installer-410-final",
+      "verdict": "PASS",
+      "log_sha256": "305b1b901ac75fae8b1c8aed2847c954fbbe5aca0b0f9f6bf04563d327599310"
+    },
+    {
+      "id": "candidate-benchmark-final",
+      "verdict": "PASS",
+      "log_sha256": "16a363b1e03d54f042b1758dc7eef6cc61538cd9c4dbc325fc2bb7c12e5487ca"
+    },
+    {
+      "id": "ci-410-final",
+      "verdict": "PASS",
+      "log_sha256": "a22537fb9a38f135a1f3a2def5df3543cb88406e0c76df5e04a7e9217a434ce4"
+    },
+    {
+      "id": "oracle-410-independent",
+      "verdict": "PASS",
+      "log_sha256": "cc2b5c86267d4c52c0ba7e5e52ab11cd339d782b6f12ab6bdd35955a34097df5"
+    },
+    {
+      "id": "release-410-final",
+      "verdict": "PASS",
+      "build_commit": "76d75f9",
+      "log_sha256": "9505aeea28803931bac63064f3ec0c6a7b33ba2a1dac15e4cbb7f91095edb1ce"
+    }
+  ],
+  "coverage": {
+    "python": {
+      "total": 572,
+      "passed": 556,
+      "skipped": 16,
+      "failed": 0
+    },
+    "javascript": {
+      "passed": 32,
+      "failed": 0
+    },
+    "mcp": {
+      "tools": 53,
+      "groups": 10,
+      "passed": 53
+    },
+    "browser": {
+      "views": 20,
+      "controls": 188,
+      "checks": 42,
+      "console_errors": 0
+    }
+  },
+  "unknown": [
+    "13 deferred discovery scenarios",
+    "controlled ACL denial across physical peers",
+    "legacy ORA8-only harness",
+    "owner-selected production sandbox behavior",
+    "hosted CI"
+  ],
+  "arm": {
+    "candidate": "4.1.0",
+    "live_checks_per_ingress": 19,
+    "ingress_paths": 2,
+    "stages": [
+      "clean application install",
+      "reboot",
+      "rollback"
+    ],
+    "sandbox_tests": 26,
+    "visible_candidates": 12,
+    "sampled_peer_records": 12,
+    "verdict": "PASS",
+    "initial_boot_probe": "FAIL",
+    "bounded_reboot_probe": "PASS"
+  },
+  "public_evidence_sha256": {
+    "ui-controls.json": "349db26cbb1776977bbf12a9402a001301b9d479ff76c6012da9bbff33c4fcf7",
+    "mcp-tools.json": "a2d3cea3d3d96a1047b3a1fafe11cbda87728d4ceb27cd72e384f74e2465318a",
+    "oracle-arm.txt": "3cb364cb122d8a5b97bd33eea25eb84554981f10b372f11478205a1900bb696b",
+    "oracle-arm-401.txt": "f71d8d7f0c84b3e8566555c3f94d6312f418e223e6db0dff343d17eedb7cebbe",
+    "overview-desktop.png": "e81def31b8fd98f473baf170a63c0d6f37205c6ed1630a0c192087273d7fcc11",
+    "overview-390.png": "3bb2cc7a8263e2fac6d8a2625a82d473cc06471e6515c831367cc0468603ba4c",
+    "topology-desktop.png": "923c0427f2416dab1442247239a8c36515c6934a759c0b4eeb8ae4bf06eeaef0"
+  }
+}

@@ -46,6 +46,7 @@ class AppContext:
     traces: Any = None
     tool_enabled: Callable[[str], bool] | None = None
     tool_catalog: Callable[[], list[dict[str, Any]]] | None = None
+    controls: Any = None
     version: str = ""
 
     @property

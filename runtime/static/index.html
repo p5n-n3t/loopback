@@ -20,7 +20,7 @@
 <header class="top">
   <button class="icon-btn hamburger" id="navToggle" type="button" aria-label="Toggle navigation" aria-controls="nav" aria-expanded="false"><span></span><span></span><span></span></button>
   <span class="breadcrumb"><span id="routeTitle">Overview</span></span>
-  <span class="host" title="Public host">{{HOST}}</span>
+  <span class="endpoint" title="{{PROVIDER}} · {{HOST}}"><b data-testid="endpoint-provider">{{PROVIDER}}</b> <span>{{HOST}}</span></span>
   <span class="spacer"></span>
   <span class="host" id="lastUpdated" aria-live="polite"></span>
   <button class="icon-btn" id="themeToggle" type="button" aria-label="Toggle colour theme" title="Toggle theme">◐</button>
@@ -28,7 +28,7 @@
 </header>
 <div class="layout">
   <nav id="nav" class="nav" aria-label="Sections">
-    <a class="workspace-brand" href="#/" aria-label="Loopback overview" data-testid="brand"><img class="brand-symbol" src="https://lightsprint-image-uploads.s3.us-east-1.amazonaws.com/uploads/images/2026-10-28/NkkqcpcALQ_FMecD2aRwM.png" alt="" width="36" height="36"><span><img class="brand-wordmark" src="https://lightsprint-image-uploads.s3.us-east-1.amazonaws.com/uploads/images/2026-10-28/JakyxEgh4K-gr9TRB4VkN.png" alt="Loopback" height="32"><small class="brand-url" title="Dashboard address">{{HOST}}</small></span></a>
+    <a class="workspace-brand" href="#/" aria-label="Loopback overview" data-testid="brand"><img class="brand-symbol" src="/admin/static/loopback-symbol.png" alt="" width="36" height="36"><span><img class="brand-wordmark" src="/admin/static/loopback-wordmark.png" alt="Loopback" height="32"><small class="brand-url" title="Dashboard address">{{HOST}}</small></span></a>
     <label class="nav-search"><span aria-hidden="true">⌕</span><input type="search" placeholder="Find a section" aria-label="Find a section" data-input="nav-search"></label>
     <div class="nav-group">Workspace</div>
     <a href="#/" data-route="">Overview</a>

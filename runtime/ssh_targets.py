@@ -34,6 +34,9 @@ import time
 from pathlib import Path
 from typing import Any, Iterable
 
+from machine_identity import route_binding
+from policy import PolicyError
+
 NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
 HOST_RE = re.compile(r"^[A-Za-z0-9_.:%-]{1,253}$")
 USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}\$?$")
@@ -461,7 +464,7 @@ class SSHTargetStore:
             }
             rows = [r for r in rows if r.get("name") != name] + [row]
             atomic_write_json(self.path, sorted(rows, key=lambda r: str(r.get("name"))))
-            if existing and (existing.get("host") != host or existing.get("port") != port or existing.get("user") != user):
+            if existing and route_binding("ssh", existing) != route_binding("ssh", row):
                 self._drop_probe(name)  # old result describes a different endpoint
         return self._public(row, self.last_probes())
 
@@ -539,6 +542,13 @@ class SSHTargetStore:
         kernel, arch, user, home, machine_kind}}``. Raises KeyError for unknown targets.
         """
         target = self.get(name)
+        from target_exclusions import ssh_exclusion
+
+        if ssh_exclusion(self.ctx, name, target):
+            result = {"status": "excluded", "latency_ms": None, "checked_at": time.time(),
+                      "error": "Excluded by discovery policy", "remote": {}, "via": None}
+            self._store_probe(name, result)
+            return result
         started = time.monotonic()
         result: dict[str, Any] = {"status": "error", "latency_ms": None, "checked_at": None, "error": None,
                                   "remote": {}, "via": None}
@@ -579,6 +589,7 @@ class SSHTargetStore:
         except (OSError, RuntimeError) as exc:
             result.update(status="error", error=_clip(str(exc)))
         result["checked_at"] = _now()
+        result["route_binding"] = route_binding("ssh", target)
         try:
             result["via"] = self._effective_via(target, resolve=True)
         except Exception:  # noqa: BLE001
@@ -606,7 +617,8 @@ class SSHTargetStore:
         return "sh -c " + shlex.quote(outer)
 
     async def execute(self, name: str, command: str, cwd: str | None = None, timeout: float = 120,
-                      max_output: int = 1048576, approval_id: str | None = None, observe=None) -> dict[str, Any]:
+                      max_output: int = 1048576, approval_id: str | None = None, observe=None,
+                      principal_key: str | None = None, principal: str | None = None) -> dict[str, Any]:
         """Run *command* on target *name* after gateway policy checks.
 
         Policy (``check_command`` and, when *cwd* is set, ``check_path``) is
@@ -617,9 +629,15 @@ class SSHTargetStore:
         if not isinstance(command, str) or not command.strip():
             raise ValueError("command is required")
         target = self.get(name)
-        self.ctx.policy.check_command(command, approval_id=approval_id, target=name)
+        from target_exclusions import ssh_exclusion
+
+        if ssh_exclusion(self.ctx, name, target):
+            raise PolicyError("SSH target excluded by current discovery policy")
         if cwd:
             self.ctx.policy.check_path(cwd, target=name)
+        self.ctx.policy.check_command(command, approval_id=approval_id, target=name, cwd=cwd,
+                                      principal_key=(principal_key or "") + ":" + route_binding("ssh", target),
+                                      principal=principal)
         if observe:
             observe("policy_allowed")
         max_output = max(1024, min(int(max_output), 64 * 1024 * 1024))

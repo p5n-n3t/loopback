@@ -13,10 +13,11 @@ from pathlib import Path
 
 import node_agent
 from ssh_targets import atomic_write_json, read_json
+from target_exclusions import ssh_exclusion
 
 RUNTIME = Path(__file__).resolve().parent
 WORKER_FILES = ['node_agent.py', 'worker_bridge.py', 'auth.py', 'auth_http.py', 'context.py', 'bootstrap.py',
-                'config.py', 'identity.py', 'version.py', 'policy.py', 'sandbox.py', 'audit.py']
+                'config.py', 'identity.py', 'version.py', 'policy.py', 'sandbox.py', 'audit.py', 'redaction.py']
 WORKER_PACKAGES = ['mcp>=2.3,<3', 'uvicorn>=0.52,<1', 'starlette>=1.3.1,<2', 'PyJWT>=2.13,<3',
                    'python-multipart>=0.0.20,<1', 'cryptography>=45,<51', 'httpx>=0.28,<1']
 REMOTE_ROOT = '.local/share/loopback-worker'
@@ -68,7 +69,10 @@ class WorkerManager:
     def _ssh(self, target):
         if target == 'local':
             return None
-        return self.ctx.ssh._ssh_args(self.ctx.ssh.get(target))
+        record = self.ctx.ssh.get(target)
+        if ssh_exclusion(self.ctx, target, record):
+            raise ValueError('Target excluded by discovery policy')
+        return self.ctx.ssh._ssh_args(record)
 
     def call(self, target, payload, timeout=25):
         if target == 'local':
@@ -133,6 +137,7 @@ class WorkerManager:
                     raise ValueError('This Tailscale port is already assigned on this target')
             b['desired'] = 'stopped'
             atomic_write_json(self.path, [x for x in rows if x['name'] != b['name']] + [b])
+            self.cache_at = 0
         return b
 
     def action(self, name, action):
@@ -158,6 +163,8 @@ class WorkerManager:
             return result
 
     def _sample(self, target):
+        if ssh_exclusion(self.ctx, target):
+            return {'target': target, 'status': 'excluded', 'error': 'Excluded by discovery policy'}
         try:
             payload = {'action': 'metrics'}
             if target == 'local':
@@ -206,7 +213,13 @@ class WorkerManager:
     def snapshot(self):
         with self.sample_lock:
             if self.cache and time.monotonic() - self.cache_at < 2:
-                return copy.deepcopy(self.cache)
+                cached = copy.deepcopy(self.cache)
+                cached['bindings'] = self.bindings()
+                cached['workers'] = [
+                    {'target': w['target'], 'status': 'excluded', 'error': 'Excluded by discovery policy'}
+                    if ssh_exclusion(self.ctx, w['target']) else w for w in cached.get('workers', [])
+                ]
+                return cached
             targets = sorted(set(self.targets()) | {'local'} | {b['target'] for b in self.bindings()})
             with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(targets))) as pool:
                 workers = list(pool.map(self._sample, targets))

@@ -37,6 +37,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Protocol
 
+import machine_identity
+
 SCHEMA_VERSION = 1
 STAGES = ("S0", "S1", "S2", "S3", "S4", "S5", "S6", "S7", "S8", "S9")
 STAGE_TITLES = {
@@ -187,7 +189,10 @@ class TailscaleProvider:
             if not isinstance(peer, dict):
                 continue
             dns = str(peer.get("DNSName") or "").rstrip(".") or None
-            name = str(peer.get("HostName") or (dns.split(".")[0] if dns else key))[:80]
+            hostname = str(peer.get("HostName") or "").strip()
+            if not hostname or hostname.lower().rstrip(".") in {"localhost", "localhost.localdomain"}:
+                hostname = dns.split(".")[0] if dns else hostname or str(key)
+            name = hostname[:80]
             ips = [str(a) for a in peer.get("TailscaleIPs") or [] if isinstance(a, str)]
             endpoint = dns or (ips[0] if ips else None)
             # A tailnet name is a candidate SSH route only. It is used when the operator selects the host,
@@ -400,85 +405,88 @@ def identity_tokens(record: dict[str, Any]) -> set[str]:
     return tokens
 
 
-def _strong_keys(record: dict[str, Any]) -> set[str]:
-    """Keys that justify merging records from different providers: addresses and full DNS names."""
-    keys = {f"ip:{a.lower()}" for a in record.get("addresses") or []}
-    for value in (record.get("dns_name"), (record.get("ssh") or {}).get("endpoint")):
-        if value and "." in str(value):
-            keys.add(f"dns:{str(value).rstrip('.').lower()}")
-        elif value and _ip(str(value)):
-            keys.add(f"ip:{str(value).lower()}")
-    if record.get("install_id"):
-        keys.add(f"worker:{record['install_id']}")
-    return keys
-
-
 def host_id_for(record: dict[str, Any]) -> str:
     """Stable internal ID from provider identity plus account context, never a raw secret."""
-    basis = f"{record.get('provider')}|{record.get('account') or ''}|{record.get('record_id')}"
-    return "h_" + hashlib.sha256(basis.encode("utf-8")).hexdigest()[:16]
+    try:
+        return machine_identity.machine_id_for_keys([machine_identity.identity_key(record)])
+    except ValueError:
+        basis = f"{record.get('provider')}|{record.get('account') or ''}|{record.get('record_id')}"
+        return "h_" + hashlib.sha256(basis.encode("utf-8")).hexdigest()[:16]
 
 
-def merge_candidates(records: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Group records into hosts. Returns ``(hosts, conflicts)``.
+def _provider_rank(provider: Any) -> int:
+    try:
+        return machine_identity.PROVIDER_ORDER.index(provider)
+    except ValueError:
+        return len(machine_identity.PROVIDER_ORDER)
 
-    Records merge only on a shared address, full DNS name or worker installation ID.
-    A shared short name alone produces a conflict record, not a merge (D13).
+
+def _record_sort_key(record: dict[str, Any]) -> tuple[int, str, str]:
+    return (_provider_rank(record.get("provider")), str(record.get("name") or ""), str(record.get("record_id") or ""))
+
+
+def _host_from_machine(machine: dict[str, Any]) -> dict[str, Any]:
+    """Build one host view from a machine-identity group.
+
+    ``provider_ids`` keeps its legacy provider->record_id shape for topology and
+    other consumers. ``endpoints`` and ``sources`` retain every source record,
+    including several records from the same provider.
     """
-    groups: list[dict[str, Any]] = []
-    index: dict[str, int] = {}
-    for rec in records:
-        keys = _strong_keys(rec)
-        hits = sorted({index[k] for k in keys if k in index})
-        if not hits:
-            groups.append({"records": [rec], "keys": set(keys)})
-            gi = len(groups) - 1
-        else:
-            gi = hits[0]
-            for other in hits[1:]:
-                groups[gi]["records"].extend(groups[other]["records"])
-                groups[gi]["keys"] |= groups[other]["keys"]
-                groups[other] = {"records": [], "keys": set()}
-            groups[gi]["records"].append(rec)
-            groups[gi]["keys"] |= keys
-        for k in groups[gi]["keys"]:
-            index[k] = gi
-    hosts = []
-    for g in groups:
-        if not g["records"]:
-            continue
-        recs = sorted(g["records"], key=lambda r: ["worker", "ssh_target", "tailscale", "mesh", "ssh_config", "manual"].index(r["provider"])
-                      if r["provider"] in {"worker", "ssh_target", "tailscale", "mesh", "ssh_config", "manual"} else 9)
-        primary = recs[0]
-        aliases = sorted({r["name"] for r in recs if r.get("name")} | {r["dns_name"] for r in recs if r.get("dns_name")})
-        ssh_order = ["ssh_target", "ssh_config", "manual", "worker", "mesh", "tailscale"]
-        ssh = next((r["ssh"] for r in sorted(recs, key=lambda r: ssh_order.index(r["provider"]) if r["provider"] in ssh_order else 9)
-                    if r.get("ssh")), None)
-        hosts.append({
-            "id": host_id_for(primary), "display_name": primary.get("name"), "aliases": aliases,
-            "provider_ids": {r["provider"]: r["record_id"] for r in recs},
-            "addresses": sorted({a for r in recs for a in r.get("addresses") or []}),
-            "dns_names": sorted({r["dns_name"] for r in recs if r.get("dns_name")}),
-            "os": next((r["os"] for r in recs if r.get("os")), None),
-            "kind": next((r["kind"] for r in recs if r.get("kind") and r["kind"] != "unknown"), "unknown"),
-            "online": next((r["online"] for r in recs if r.get("online") is not None), None),
-            "ssh": copy.deepcopy(ssh), "sources": recs,
-            "managed": any(r["provider"] in {"worker", "ssh_target"} for r in recs),
-            "worker": next((r.get("worker") for r in recs if r.get("worker")), None),
-        })
-    by_short: dict[str, list[dict[str, Any]]] = {}
-    for h in hosts:
-        short = str(h.get("display_name") or "").split(".")[0].lower()
-        if short:
-            by_short.setdefault(short, []).append(h)
-    conflicts = []
-    for short, group in sorted(by_short.items()):
-        if len(group) > 1:
-            ids = [h["id"] for h in group]
-            conflicts.append({"kind": "same_short_name", "name": short, "host_ids": ids,
-                              "resolution": "Hosts share a short name but no address or DNS name. They stay separate until you merge them."})
-            for h in group:
-                h.setdefault("conflicts", []).append({"kind": "same_short_name", "with": [i for i in ids if i != h["id"]]})
+    recs = sorted(machine["records"], key=_record_sort_key)
+    primary = recs[0]
+    aliases = sorted({r["name"] for r in recs if r.get("name")} | {r["dns_name"] for r in recs if r.get("dns_name")})
+    ssh_order = ["ssh_target", "ssh_config", "manual", "worker", "mesh", "tailscale"]
+    ssh = next((r["ssh"] for r in sorted(recs, key=lambda r: ssh_order.index(r["provider"]) if r["provider"] in ssh_order else 9)
+                if r.get("ssh")), None)
+    provider_ids: dict[str, str] = {}
+    provider_record_ids: dict[str, list[str]] = {}
+    for rec in recs:
+        provider, record_id = str(rec["provider"]), str(rec["record_id"])
+        provider_ids.setdefault(provider, record_id)
+        provider_record_ids.setdefault(provider, []).append(record_id)
+    sources = []
+    for rec in recs:
+        item = copy.deepcopy(rec)
+        item["identity_key"] = machine_identity.identity_key(item)
+        item["endpoint_id"] = machine_identity.endpoint_id(item)
+        sources.append(item)
+    link_ids = list(machine.get("link_ids") or [])
+    return {
+        "id": machine["machine_id"], "machine_id": machine["machine_id"],
+        "identity_keys": list(machine["identity_keys"]),
+        "identity_status": "linked" if link_ids else "single",
+        "link_id": machine.get("link_id"), "link_ids": link_ids,
+        "display_name": primary.get("name"), "aliases": aliases,
+        "provider_ids": provider_ids,
+        "provider_record_ids": {k: sorted(set(v)) for k, v in provider_record_ids.items()},
+        "endpoints": [copy.deepcopy(e) for e in machine["endpoints"]],
+        "endpoint_ids": [e["endpoint_id"] for e in machine["endpoints"]],
+        "addresses": sorted({a for r in recs for a in r.get("addresses") or []}),
+        "dns_names": sorted({r["dns_name"] for r in recs if r.get("dns_name")}),
+        "os": next((r["os"] for r in recs if r.get("os")), None),
+        "kind": next((r["kind"] for r in recs if r.get("kind") and r["kind"] != "unknown"), "unknown"),
+        "online": next((r["online"] for r in recs if r.get("online") is not None), None),
+        "ssh": copy.deepcopy(ssh), "sources": sources,
+        "managed": any(r["provider"] in {"worker", "ssh_target", "mcp_node"} for r in recs),
+        "worker": next((r.get("worker") for r in recs if r.get("worker")), None),
+    }
+
+
+def merge_candidates(records: list[dict[str, Any]], links: list[dict[str, Any]] | None = None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Group records into machines. Returns ``(hosts, conflicts)``.
+
+    Identity is the provider/account/record tuple. Addresses and names are weak
+    matches: they produce conflict records, never automatic merges. Only an
+    explicit verified owner mapping in ``links`` may group distinct identities.
+    """
+    machines, conflicts = machine_identity.group_records(records, links)
+    hosts = [_host_from_machine(machine) for machine in machines]
+    for host in hosts:
+        for conflict in conflicts:
+            if host["id"] in conflict["host_ids"]:
+                host.setdefault("conflicts", []).append({
+                    "kind": conflict["kind"], "with": [i for i in conflict["host_ids"] if i != host["id"]],
+                })
     return hosts, conflicts
 
 
@@ -564,8 +572,42 @@ def _atomic_write(path: Path, data: Any) -> None:
 
 
 def empty_state() -> dict[str, Any]:
-    return {"schema_version": SCHEMA_VERSION, "hosts": {}, "manual": [], "runs": [], "providers": {}, "conflicts": [],
-            "plans": {}, "owned_resources": [], "known_host_confirmations": []}
+    return {"schema_version": SCHEMA_VERSION, "identity_version": machine_identity.IDENTITY_VERSION, "hosts": {}, "manual": [], "runs": [], "providers": {}, "conflicts": [],
+            "plans": {}, "owned_resources": [], "known_host_confirmations": [], "identity_links": []}
+
+
+def _backfill_host_identity(host: dict[str, Any], hid: str) -> None:
+    """Add identity metadata to a migrated host without dropping legacy fields."""
+    sources = host.get("sources")
+    records = [s for s in sources if isinstance(s, dict) and s.get("provider") and s.get("record_id")] if isinstance(sources, list) else []
+    if not records:
+        provider_ids = host.get("provider_ids") if isinstance(host.get("provider_ids"), dict) else {}
+        records = [{"provider": provider, "record_id": record_id, "account": None,
+                    "name": host.get("display_name"), "addresses": [], "dns_name": None}
+                   for provider, record_id in provider_ids.items() if provider != "local" and record_id]
+        if records and not host.get("sources"):
+            host["sources"] = [copy.deepcopy(r) for r in records]
+    keys = []
+    for record in records:
+        try:
+            keys.append(machine_identity.identity_key(record))
+        except ValueError:
+            continue
+    if keys:
+        host["identity_keys"] = sorted(set(keys))
+    host["machine_id"] = host.get("machine_id") or hid
+    if not isinstance(host.get("endpoints"), list):
+        host["endpoints"] = [machine_identity.endpoint_record(r) for r in records]
+    provider_record_ids: dict[str, list[str]] = {}
+    for record in records:
+        provider_record_ids.setdefault(str(record["provider"]), []).append(str(record["record_id"]))
+    if provider_record_ids:
+        host["provider_record_ids"] = {k: sorted(set(v)) for k, v in provider_record_ids.items()}
+    if not isinstance(host.get("provider_ids"), dict) and records:
+        provider_ids = {}
+        for record in sorted(records, key=_record_sort_key):
+            provider_ids.setdefault(record["provider"], record["record_id"])
+        host["provider_ids"] = provider_ids
 
 
 def migrate_state(data: Any) -> dict[str, Any]:
@@ -578,7 +620,28 @@ def migrate_state(data: Any) -> dict[str, Any]:
     state = empty_state()
     for key in state:
         if key in data and key != "schema_version":
-            state[key] = data[key]
+            state[key] = copy.deepcopy(data[key])
+    state["schema_version"] = SCHEMA_VERSION
+    if not isinstance(state.get("identity_links"), list):
+        state["identity_links"] = []
+    hosts = state.get("hosts")
+    if isinstance(hosts, dict):
+        migrated = {}
+        for hid, host in hosts.items():
+            if not isinstance(host, dict):
+                continue
+            _backfill_host_identity(host, hid)
+            if hid != "local" and not data.get("identity_version") and len(host.get("identity_keys") or []) > 1:
+                separated, _conflicts = merge_candidates(host.get("sources") or [])
+                for new in separated:
+                    new.update(state="stale", listed=False, axes={}, last_listed=host.get("last_listed"),
+                               first_seen=host.get("first_seen"), excluded=bool(host.get("excluded")),
+                               next_action="Refresh and verify this endpoint")
+                    migrated[new["id"]] = new
+            else:
+                migrated[hid] = host
+        state["hosts"] = migrated
+    state["identity_version"] = machine_identity.IDENTITY_VERSION
     return state
 
 
@@ -647,6 +710,16 @@ class StagedScanner:
         entry.update(detail)
 
     # ---------------------------------------------------------------- S0..S2 (no remote contact)
+    def list_if_stale(self, max_age: float = 60.0) -> dict[str, Any]:
+        """Coalesce refreshes; only read local providers, never probe candidates."""
+        with self._lock:
+            latest = max((float(run.get("finished_at") or 0)
+                          for run in self.state.get("runs", [])
+                          if run.get("kind") == "list" and run.get("status") == "done"), default=0)
+            if latest and self.env.clock() - latest < max_age:
+                return self.snapshot()
+            return self.list_hosts()
+
     def list_hosts(self) -> dict[str, Any]:
         """Run S0–S2. Reads local provider state only; contacts no remote host."""
         with self._lock:
@@ -676,36 +749,9 @@ class StagedScanner:
                         providers={k: v.get("state") for k, v in providers.items()})
 
             self._stage(run, "S2", "running")
-            merged, conflicts = merge_candidates(records[: self.limits["max_candidates"]])
-            previous = self.state["hosts"]
-            hosts: dict[str, dict[str, Any]] = {}
             now = self.env.clock()
-            for host in merged:
-                tokens = set()
-                for src in host["sources"]:
-                    tokens |= identity_tokens(src)
-                prior = previous.get(host["id"]) or {}
-                host["axes"] = prior.get("axes") or {}
-                host["first_seen"] = prior.get("first_seen") or now
-                host["last_listed"] = now
-                hit = is_excluded(tokens, excluded)
-                host["excluded"] = bool(hit)
-                host["exclusion_match"] = hit
-                if hit:
-                    # An excluded host keeps only its listing; no axes, no probe history.
-                    host["axes"] = {}
-                    host["ssh"] = None
-                host["state"] = self._host_state(host, prior, now)
-                host["next_action"] = self._next_action(host)
-                hosts[host["id"]] = host
-            # Hosts that disappeared from every provider are kept as stale, not deleted (H18).
-            for hid, prior in previous.items():
-                if hid not in hosts and prior.get("id") != "local":
-                    keep = copy.deepcopy(prior)
-                    keep["state"] = "stale" if not prior.get("excluded") else "excluded"
-                    keep["listed"] = False
-                    hosts[hid] = keep
-            hosts["local"] = self._local_record(local, now, previous.get("local"))
+            hosts, conflicts = self._build_hosts(records, excluded, copy.deepcopy(self.state["hosts"]), now)
+            hosts["local"] = self._local_record(local, now, self.state["hosts"].get("local"))
             self.state["hosts"] = hosts
             self.state["providers"] = providers
             self.state["conflicts"] = conflicts
@@ -717,8 +763,133 @@ class StagedScanner:
             self._save()
             return self.snapshot()
 
+    def _build_hosts(self, records: list[dict[str, Any]], excluded: list[str], previous: dict[str, dict[str, Any]],
+                      now: float) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+        """Build the host map from provider records, stale state and identity links.
+
+        Prior probes are carried only for the same identity set and unchanged route.
+        """
+        merged, conflicts = merge_candidates(records[: self.limits["max_candidates"]],
+                                             links=self.state.get("identity_links") or [])
+        hosts: dict[str, dict[str, Any]] = {}
+        for host in merged:
+            prior = self._safe_prior(host, previous)
+            host["axes"] = copy.deepcopy(prior.get("axes") or {})
+            host["first_seen"] = prior.get("first_seen") or now
+            host["last_listed"] = now
+            if prior.get("inventory"):
+                host["inventory"] = copy.deepcopy(prior["inventory"])
+            hit = is_excluded(self._host_tokens(host), excluded)
+            host["excluded"] = bool(hit)
+            host["exclusion_match"] = hit
+            if hit:
+                # An excluded host keeps only its listing; no axes, probe history or route.
+                host["axes"] = {}
+                host["ssh"] = None
+                host.pop("inventory", None)
+            host["state"] = self._host_state(host, prior, now)
+            host["next_action"] = self._next_action(host)
+            hosts[host["id"]] = host
+        # Hosts that disappeared from every provider are kept as stale, not deleted (H18),
+        # unless a current link group or split still represents their identity keys.
+        current_keys: set[str] = set()
+        for host in hosts.values():
+            current_keys |= set(host.get("identity_keys") or [])
+        for hid, prior in previous.items():
+            if hid in hosts or hid == "local" or not isinstance(prior, dict):
+                continue
+            prior_keys = set(prior.get("identity_keys") or [])
+            if prior_keys and (prior_keys & current_keys):
+                continue
+            keep = copy.deepcopy(prior)
+            hit = is_excluded(self._host_tokens(keep), excluded)
+            keep["excluded"] = bool(hit)
+            keep["exclusion_match"] = hit
+            keep["state"] = "excluded" if hit else "stale"
+            if hit:
+                keep["axes"], keep["ssh"] = {}, None
+                keep.pop("inventory", None)
+            keep["listed"] = False
+            hosts[hid] = keep
+        return hosts, conflicts
+
+    def _safe_prior(self, host: dict[str, Any], previous: dict[str, dict[str, Any]]) -> dict[str, Any]:
+        # Probe history describes the exact previously chosen endpoint. A merge,
+        # split, address change or new route needs a new probe.
+        prior = previous.get(host["id"])
+        if not isinstance(prior, dict):
+            return {}
+        if set(prior.get("identity_keys") or []) != set(host.get("identity_keys") or []):
+            return {}
+        if (prior.get("excluded") or prior.get("listed") is False
+                or machine_identity.host_binding(prior) != machine_identity.host_binding(host)):
+            return {}
+        return prior
+
+    @staticmethod
+    def _host_tokens(host: dict[str, Any]) -> set[str]:
+        tokens: set[str] = set()
+        for record in host.get("sources") or []:
+            tokens |= identity_tokens(record)
+        for endpoint in host.get("endpoints") or []:
+            tokens |= identity_tokens(endpoint)
+        for value in [host.get("display_name"), *(host.get("aliases") or []), *(host.get("addresses") or []),
+                      *(host.get("dns_names") or [])]:
+            if not value:
+                continue
+            token = str(value).strip().rstrip(".").lower()
+            tokens.add(token)
+            if not _ip(token) and "." in token:
+                tokens.add(token.split(".", 1)[0])
+        return tokens
+
+    def _current_exclusion(self, host: dict[str, Any]) -> str | None:
+        """Re-read the live exclusion policy; never trust a stale snapshot flag."""
+        try:
+            entries = self.excluded()
+        except Exception as exc:  # noqa: BLE001 - fail closed: unknown policy must not contact a host
+            return f"exclusion policy unavailable: {str(exc)[:120]}"
+        return is_excluded(self._host_tokens(host), entries)
+
+    def _mark_excluded(self, hid: str, match: str) -> None:
+        with self._lock:
+            host = self.state["hosts"].get(hid)
+            if host is None:
+                return
+            host["excluded"] = True
+            host["exclusion_match"] = match
+            host["axes"] = {}
+            host["ssh"] = None
+            host.pop("inventory", None)
+            host["state"] = "excluded"
+            host["next_action"] = self._next_action(host)
+            self._save()
+
+    def _clear_exclusion(self, hid: str) -> None:
+        with self._lock:
+            host = self.state["hosts"].get(hid)
+            if host is None:
+                return
+            host["excluded"] = False
+            host["exclusion_match"] = None
+            host["ssh"] = host.get("ssh") or self._route_from_sources(host)
+            host["state"] = self._host_state(host, host, self.env.clock())
+            host["next_action"] = self._next_action(host)
+            self._save()
+
+    @staticmethod
+    def _route_from_sources(host: dict[str, Any]) -> dict[str, Any] | None:
+        order = ["ssh_target", "ssh_config", "manual", "worker", "mesh", "tailscale"]
+        for provider in order:
+            for record in host.get("sources") or []:
+                if record.get("provider") == provider and record.get("ssh"):
+                    return copy.deepcopy(record["ssh"])
+        return None
+
     def _local_record(self, local: dict[str, Any], now: float, prior: dict[str, Any] | None) -> dict[str, Any]:
-        return {"id": "local", "display_name": local.get("hostname") or "local", "aliases": ["local"], "provider_ids": {"local": "local"},
+        return {"id": "local", "machine_id": "local", "identity_keys": [], "identity_status": "local",
+                "display_name": local.get("hostname") or "local", "aliases": ["local"], "provider_ids": {"local": "local"},
+                "provider_record_ids": {"local": ["local"]}, "endpoints": [], "endpoint_ids": [],
                 "addresses": [], "dns_names": [], "os": local.get("os"), "kind": local.get("kind", "unknown"), "online": True,
                 "ssh": None, "sources": [], "managed": True, "excluded": False, "state": "local", "first_seen": (prior or {}).get("first_seen") or now,
                 "last_listed": now, "axes": {"process": observation("local", "process", "ok", source="gateway", env=self.env)},
@@ -767,6 +938,111 @@ class StagedScanner:
             "no_ssh_route": "No SSH route is known. Add an OpenSSH alias or a manual entry for this host.",
             "failed": "The last probe failed. Open the host for the exact layer and retry.",
         }.get(host.get("state", ""), "Probe the host.")
+
+    # ---------------------------------------------------------------- verified owner mappings
+    def _host_identity_keys(self, host: dict[str, Any]) -> set[str]:
+        keys = set(str(k) for k in (host.get("identity_keys") or []) if k)
+        if not keys:
+            for provider, record_id in (host.get("provider_ids") or {}).items():
+                if provider == "local" or not record_id:
+                    continue
+                keys.add(machine_identity.identity_key_from(provider, None, record_id))
+        return keys
+
+    def link_hosts(self, host_ids: list[str], *, note: str | None = None) -> dict[str, Any]:
+        """Record an explicit verified owner mapping between distinct identities.
+
+        Linking is reversible and never deletes sources. Existing links that
+        intersect the selection are folded into one deterministic mapping.
+        """
+        ids = [h for h in dict.fromkeys(host_ids) if isinstance(h, str)]
+        if len(ids) < 2:
+            raise ValueError("select at least two hosts to link")
+        with self._lock:
+            selected: set[str] = set()
+            bindings = {}
+            for hid in ids:
+                host = self.state["hosts"].get(hid)
+                if host is None:
+                    raise KeyError(f"unknown host: {hid}")
+                if self._current_exclusion(host):
+                    raise ValueError("excluded hosts cannot be linked")
+                if host.get("state") == "stale" or host.get("listed") is False:
+                    raise ValueError("refresh stale hosts before linking")
+                selected |= self._host_identity_keys(host)
+                bindings.update({machine_identity.identity_key(r): machine_identity.source_binding(r)
+                                 for r in host.get("sources") or []})
+            if len(selected) < 2:
+                raise ValueError("linking needs records from at least two distinct provider identities")
+            kept: list[dict[str, Any]] = []
+            members = set(selected)
+            for link in self.state.get("identity_links") or []:
+                if not isinstance(link, dict):
+                    continue
+                link_keys: set[str] = set()
+                for member in link.get("members") or []:
+                    if isinstance(member, dict) and member.get("provider") and member.get("record_id"):
+                        link_keys.add(machine_identity.identity_key(member))
+                # The selected hosts already contain the complete visible groups.
+                # Never import a vanished or reassigned alias from an older link.
+                if not link_keys & members:
+                    kept.append(link)
+            mapping = {"id": machine_identity.link_id_for(machine_identity.members_from_keys(members)),
+                       "kind": "owner_verified", "members": machine_identity.members_from_keys(members),
+                       "bindings": bindings, "created_at": self.env.clock(), "note": (note or None)}
+            kept = [link for link in kept if link.get("id") != mapping["id"]]
+            kept.append(mapping)
+            self.state["identity_links"] = kept
+            self._save()
+        self._relink()
+        return {"mapping": copy.deepcopy(mapping), "snapshot": self.snapshot()}
+
+    def unlink_mapping(self, mapping_id: str) -> dict[str, Any]:
+        """Remove a verified owner mapping, splitting the group back into identities."""
+        with self._lock:
+            links = [link for link in (self.state.get("identity_links") or []) if isinstance(link, dict)]
+            kept = [link for link in links if link.get("id") != mapping_id]
+            if len(kept) == len(links):
+                raise KeyError("mapping not found")
+            self.state["identity_links"] = kept
+            self._save()
+        self._relink()
+        return {"removed": mapping_id, "snapshot": self.snapshot()}
+
+    def identity_state(self) -> dict[str, Any]:
+        snapshot = self.snapshot()
+        return {
+            "schema_version": SCHEMA_VERSION, "identity_version": machine_identity.IDENTITY_VERSION,
+            "links": snapshot.get("identity_links") or [],
+            "hosts": [{"id": h["id"], "machine_id": h.get("machine_id"), "display_name": h.get("display_name"),
+                       "link_id": h.get("link_id"), "identity_keys": h.get("identity_keys") or [],
+                       "endpoints": h.get("endpoints") or [], "provider_ids": h.get("provider_ids") or {},
+                       "excluded": bool(h.get("excluded")), "state": h.get("state")}
+                      for h in snapshot.get("hosts") or [] if h.get("id") != "local"],
+        }
+
+    def _relink(self) -> None:
+        """Rebuild host groups from retained sources after an identity mapping change."""
+        with self._lock:
+            previous = copy.deepcopy(self.state["hosts"])
+            records: list[dict[str, Any]] = []
+            for hid, host in previous.items():
+                if hid == "local" or not isinstance(host, dict) or host.get("listed") is False:
+                    continue
+                for source in host.get("sources") or []:
+                    if isinstance(source, dict) and source.get("provider") and source.get("record_id"):
+                        records.append(copy.deepcopy(source))
+            now = self.env.clock()
+            excluded = list(self.excluded())
+            hosts, conflicts = self._build_hosts(records, excluded, previous, now)
+            local = previous.get("local")
+            if isinstance(local, dict):
+                hosts["local"] = local
+            else:
+                hosts["local"] = self._local_record(self.local_host(), now, None)
+            self.state["hosts"] = hosts
+            self.state["conflicts"] = conflicts
+            self._save()
 
     # ---------------------------------------------------------------- manual entries
     def add_manual(self, *, host: str, port: int = 22, user: str | None = None, label: str | None = None,
@@ -870,9 +1146,15 @@ class StagedScanner:
             host = copy.deepcopy(self.state["hosts"].get(hid))
         if host is None:
             return {"outcome": "unknown_host"}
-        if host.get("excluded") or host.get("id") == "local":
-            return {"outcome": "excluded" if host.get("excluded") else "local", "detail": "not contacted"}
-        ssh = host.get("ssh")
+        if host.get("id") == "local":
+            return {"outcome": "local", "detail": "not contacted"}
+        hit = self._current_exclusion(host)
+        if hit:
+            self._mark_excluded(hid, hit)
+            return {"outcome": "excluded", "detail": "not contacted; current exclusion policy matches"}
+        if host.get("excluded"):
+            self._clear_exclusion(hid)
+        ssh = host.get("ssh") or self._route_from_sources(host)
         axes: dict[str, Any] = {}
         if not ssh:
             axes["ssh"] = observation(hid, "ssh", "no_access_route", source="scan", env=self.env,
@@ -900,6 +1182,12 @@ class StagedScanner:
             return {"outcome": "error"}
         from ssh_targets import _PROBE_SCRIPT, machine_kind_from, parse_probe_output
 
+        hit = self._current_exclusion(host)
+        if not hit and endpoint and not _ip(endpoint) and not ssh.get("alias"):
+            hit = is_excluded(set(addrs), self.excluded())
+        if hit:
+            self._mark_excluded(hid, hit)
+            return {"outcome": "excluded", "detail": "not contacted; current exclusion policy matches"}
         started = time.monotonic()
         res = self.env.runner([*argv, "sh -c " + shlex.quote(_PROBE_SCRIPT)], float(self.limits["command_timeout"]) + 2)
         duration = int((time.monotonic() - started) * 1000)
@@ -951,7 +1239,11 @@ class StagedScanner:
     # ---------------------------------------------------------------- host keys (D10)
     def host_key_scan(self, hid: str) -> dict[str, Any]:
         host = self._host(hid)
-        ssh = host.get("ssh") or {}
+        hit = self._current_exclusion(host)
+        if hit:
+            self._mark_excluded(hid, hit)
+            raise ValueError("host is excluded by current discovery policy")
+        ssh = host.get("ssh") or self._route_from_sources(host) or {}
         target = ssh.get("endpoint") or ssh.get("alias")
         if not target or not HOST_TOKEN.fullmatch(str(target)):
             raise ValueError("no SSH endpoint to scan")
@@ -971,7 +1263,11 @@ class StagedScanner:
         if self.known_hosts is None:
             raise RuntimeError("no Loopback known_hosts file is configured")
         host = self._host(hid)
-        ssh = host.get("ssh") or {}
+        hit = self._current_exclusion(host)
+        if hit:
+            self._mark_excluded(hid, hit)
+            raise ValueError("host is excluded by current discovery policy")
+        ssh = host.get("ssh") or self._route_from_sources(host) or {}
         target = ssh.get("endpoint") or ssh.get("alias")
         port = int(ssh.get("port") or 22)
         res = self.env.runner(["ssh-keyscan", "-T", "5", "-p", str(port), str(target)], 8.0)
@@ -998,15 +1294,14 @@ class StagedScanner:
     def plan_enrollment(self, host_ids: list[str], *, ssh_store: Any = None, install_worker: bool = True) -> dict[str, Any]:
         steps: list[dict[str, Any]] = []
         blocked: list[dict[str, Any]] = []
-        existing = set()
-        if ssh_store is not None:
-            try:
-                existing = {t["name"] for t in ssh_store.list()}
-            except Exception:  # noqa: BLE001
-                existing = set()
+        existing = {t["name"]: t for t in ssh_store.list()} if ssh_store is not None else {}
+        bindings = {}
+        claimed = set()
         for hid in dict.fromkeys(host_ids):
             host = self._host(hid)
-            if host.get("excluded"):
+            hit = self._current_exclusion(host)
+            if hit:
+                self._mark_excluded(hid, hit)
                 blocked.append({"host_id": hid, "reason": "excluded by discovery policy"})
                 continue
             ssh_axis = (host.get("axes") or {}).get("ssh") or {}
@@ -1014,12 +1309,18 @@ class StagedScanner:
                 blocked.append({"host_id": hid, "reason": "probe the host successfully first (fresh SSH ok is required)"})
                 continue
             name = _target_name(host)
-            ssh = host.get("ssh") or {}
+            ssh = host.get("ssh") or self._route_from_sources(host) or {}
+            fields = ({"name": name, "host": ssh["alias"], "use_ssh_config": True, "user": ssh.get("user") or "loopback"} if ssh.get("alias") else
+                      {"name": name, "host": ssh.get("endpoint"), "port": int(ssh.get("port") or 22), "user": ssh.get("user") or "root"})
+            binding = machine_identity.route_binding("ssh", fields)
+            if name in claimed or (name in existing and machine_identity.route_binding("ssh", existing[name]) != binding):
+                blocked.append({"host_id": hid, "reason": "SSH target name belongs to a different route"})
+                continue
+            claimed.add(name)
+            bindings[hid] = {"host": machine_identity.host_binding(host), "route": binding}
             if name in existing:
                 steps.append({"host_id": hid, "action": "reuse_ssh_target", "name": name, "mutation": False})
             else:
-                fields = ({"name": name, "host": ssh["alias"], "use_ssh_config": True, "user": ssh.get("user") or "loopback"} if ssh.get("alias") else
-                          {"name": name, "host": ssh.get("endpoint"), "port": int(ssh.get("port") or 22), "user": ssh.get("user") or "root"})
                 fields.update({"display_name": host.get("display_name"), "kind": _ssh_kind(host.get("kind"))})
                 steps.append({"host_id": hid, "action": "register_ssh_target", "name": name, "fields": fields, "mutation": True,
                               "rollback": f"remove SSH target {name}"})
@@ -1028,7 +1329,7 @@ class StagedScanner:
                               "privilege": "the SSH user's own account; no sudo", "requires": "Python 3.11+ with venv on the host",
                               "rollback": "stop the worker and remove ~/.local/share/loopback-worker on the host"})
         plan = {"id": "plan_" + uuid.uuid4().hex[:12], "created_at": self.env.clock(), "host_ids": list(dict.fromkeys(host_ids)),
-                "steps": steps, "blocked": blocked, "secrets_needed": [], "status": "planned",
+                "bindings": bindings, "steps": steps, "blocked": blocked, "secrets_needed": [], "status": "planned",
                 "note": "Applying registers SSH targets, then hands worker installation to the existing Fleet installer. "
                         "Listing or probing never installs anything."}
         with self._lock:
@@ -1059,13 +1360,46 @@ class StagedScanner:
                 step["skipped_reason"] = "an earlier step for this host failed"
                 results.append({"step": i, "outcome": "skipped", "reason": step["skipped_reason"]})
                 continue
+            # Re-check the live exclusion policy at apply time: a plan can be stale.
+            try:
+                current_host = self._host(step["host_id"])
+            except KeyError:
+                current_host = None
+            hit = self._current_exclusion(current_host) if current_host is not None else None
+            expected = (plan.get("bindings") or {}).get(step["host_id"]) or {}
+            axis = ((current_host or {}).get("axes") or {}).get("ssh") or {}
+            reason = None
+            if hit:
+                reason = "excluded by current discovery policy"
+            elif (not current_host or current_host.get("listed") is False
+                  or machine_identity.host_binding(current_host) != expected.get("host")):
+                reason = "host identity changed; plan again"
+            elif axis.get("result") != "ok" or freshness(axis, self.env.clock()) != "fresh":
+                reason = "SSH observation expired; probe and plan again"
+            else:
+                current = next((r for r in ssh_store.list() if r["name"] == step["name"]), None)
+                if step["action"] == "register_ssh_target":
+                    if current is not None or machine_identity.route_binding("ssh", step["fields"]) != expected.get("route"):
+                        reason = "SSH registration changed; plan again"
+                elif not current or machine_identity.route_binding("ssh", current) != expected.get("route"):
+                    reason = "SSH target changed; plan again"
+            if reason:
+                step["error"] = reason
+                step["skipped_reason"] = reason
+                results.append({"step": i, "outcome": "blocked", "reason": reason})
+                failed_hosts.add(step["host_id"])
+                if hit:
+                    self._mark_excluded(step["host_id"], hit)
+                with self._lock:
+                    self._save()
+                continue
             step.pop("skipped_reason", None)
             lock = self._host_locks.setdefault(step["host_id"], threading.Lock())
             with lock:
                 try:
                     if step["action"] == "register_ssh_target":
                         ssh_store.upsert(**step["fields"])
-                        self._own({"kind": "ssh_target", "name": step["name"], "plan_id": plan_id})
+                        self._own({"kind": "ssh_target", "name": step["name"], "plan_id": plan_id, "binding": expected["route"]})
                     elif step["action"] == "install_worker":
                         if workers is None:
                             raise RuntimeError("worker installer is unavailable in this runtime")
@@ -1107,6 +1441,10 @@ class StagedScanner:
         for res in owned:
             if res["kind"] == "ssh_target":
                 try:
+                    target = next((r for r in ssh_store.list() if r["name"] == res["name"]), None)
+                    if target is None or machine_identity.route_binding("ssh", target) != res.get("binding"):
+                        preserved.append({**res, "reason": "target removed or changed since enrollment"})
+                        continue
                     if ssh_store.remove(res["name"]):
                         removed.append(res)
                 except Exception:  # noqa: BLE001
@@ -1145,12 +1483,18 @@ class StagedScanner:
             runs = copy.deepcopy(self.state["runs"][-5:])
             conflicts = copy.deepcopy(self.state["conflicts"])
             manual = copy.deepcopy(self.state["manual"])
+            identity_links = copy.deepcopy(self.state.get("identity_links") or [])
         for h in hosts:
             for axis in (h.get("axes") or {}).values():
                 axis["freshness"] = freshness(axis, now)
             if not include_sources:
-                h["sources"] = [{k: s.get(k) for k in ("provider", "record_id", "account", "observed_at", "evidence", "confidence", "online")}
+                h["sources"] = [{k: s.get(k) for k in ("provider", "record_id", "account", "identity_key", "endpoint_id",
+                                                       "observed_at", "evidence", "confidence", "online")}
                                 for s in h.get("sources") or []]
+                h["endpoints"] = [{k: e.get(k) for k in ("id", "endpoint_id", "identity_key", "provider", "account", "record_id",
+                                                        "name", "addresses", "dns_name", "ssh", "observed_at", "expires_at",
+                                                        "evidence", "confidence", "online", "kind")}
+                                  for e in h.get("endpoints") or []]
         hosts.sort(key=lambda h: (h["id"] != "local", h.get("excluded", False), str(h.get("display_name") or "").lower()))
         counts: dict[str, int] = {}
         for h in hosts:
@@ -1166,8 +1510,10 @@ class StagedScanner:
                 empty_reason = "provider_unavailable"
             else:
                 empty_reason = "no_peers"
-        return {"schema_version": SCHEMA_VERSION, "generated_at": now, "hosts": hosts, "providers": providers, "runs": runs,
+        return {"schema_version": SCHEMA_VERSION, "identity_version": machine_identity.IDENTITY_VERSION,
+                "generated_at": now, "hosts": hosts, "providers": providers, "runs": runs,
                 "conflicts": conflicts, "manual": manual, "counts": counts, "empty_reason": empty_reason,
+                "identity_links": identity_links,
                 "excluded": list(self.excluded()), "stages": [{"id": s, "title": STAGE_TITLES[s]} for s in STAGES],
                 "limits": {k: self.limits[k] for k in ("probe_concurrency", "enroll_concurrency", "command_timeout", "scan_timeout")}}
 
@@ -1197,7 +1543,8 @@ def build_scanner(ctx: Any, env: ScanEnv | None = None) -> StagedScanner:
                    {"alias": None, "endpoint": host, "port": t.get("port"), "user": t.get("user"), "jump": None})
             out.append(candidate("ssh_target", t["name"], name=t.get("display_name") or t["name"], env=e,
                                  addresses=[host] if _ip(host) else [], dns_name=host if "." in host and not _ip(host) else None,
-                                 ssh=ssh, kind=t.get("kind") or "unknown", confidence="registered", evidence="registered SSH target"))
+                                 ssh=ssh, kind=t.get("kind") or "unknown", confidence="registered", evidence="registered SSH target",
+                                 extra={"route_binding": machine_identity.route_binding("ssh", t)}))
         return out
 
     def worker_records(e: ScanEnv) -> list[dict[str, Any]]:
@@ -1212,6 +1559,26 @@ def build_scanner(ctx: Any, env: ScanEnv | None = None) -> StagedScanner:
                                  extra={"worker": {"installed": True, "target": name}}))
         return out
 
+    def mcp_node_records(e: ScanEnv) -> list[dict[str, Any]]:
+        from urllib.parse import urlsplit
+
+        fleet = getattr(ctx, "fleet", None)
+        if fleet is None:
+            return []
+        result = []
+        for node in fleet.list():
+            try:
+                endpoint = urlsplit(str(node.get("url") or "")).hostname
+            except ValueError:
+                endpoint = None
+            if endpoint:
+                result.append(candidate("mcp_node", node["name"], name=node["name"], env=e,
+                                        addresses=[endpoint] if _ip(endpoint) else [],
+                                        dns_name=endpoint if not _ip(endpoint) else None,
+                                        confidence="registered", evidence="registered MCP node",
+                                        extra={"route_binding": machine_identity.route_binding("node", node)}))
+        return result
+
     def excluded() -> list[str]:
         cfg = (getattr(ctx.config, "data", {}) or {}).get("discovery") or {}
         return [str(x) for x in (cfg.get("excluded_targets") or [])]
@@ -1221,7 +1588,8 @@ def build_scanner(ctx: Any, env: ScanEnv | None = None) -> StagedScanner:
         return {k: cfg[k] for k in DEFAULT_LIMITS if k in cfg}
 
     providers = [TailscaleProvider(), MeshProvider(), SshConfigProvider(),
-                 StaticProvider("ssh_target", ssh_target_records), StaticProvider("worker", worker_records)]
+                 StaticProvider("ssh_target", ssh_target_records), StaticProvider("worker", worker_records),
+                 StaticProvider("mcp_node", mcp_node_records)]
 
     def local_host() -> dict[str, Any]:
         import platform

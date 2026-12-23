@@ -8,27 +8,38 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from optional_tools import find_cloudflared
+
 
 def inventory(home: Path) -> dict[str, Any]:
     result: dict[str, Any] = {
-        "binaries": {name: bool(shutil.which(name)) for name in ("tailscale", "cloudflared", "ngrok", "ssh")},
+        "binaries": {**{name: bool(shutil.which(name)) for name in ("tailscale", "ngrok", "ssh")},
+                     "cloudflared": bool(find_cloudflared(home))},
         "tailscale": {"state": "not-installed", "routes": "unknown"},
         "ssh_aliases": [], "ssh_config": "not-found", "scope": "local read-only; no remote connections",
+        "cloudflare_configs": [],
     }
+    for root in (home / ".cloudflared", home / ".config" / "cloudflared"):
+        for name in ("loopback.yml", "config.yml", "config.yaml"):
+            path = root / name
+            if path.is_file() and not path.is_symlink():
+                result["cloudflare_configs"].append(str(path))
     if result["binaries"]["tailscale"]:
         for command, field in ((["status", "--json"], "state"), (["serve", "status", "--json"], "routes")):
             try:
                 proc = subprocess.run(["tailscale", *command], capture_output=True, text=True, timeout=4)
-                if proc.returncode:
+                data = json.loads(proc.stdout)
+                # A logged-out daemon can emit useful JSON and exit nonzero.
+                if not isinstance(data, dict) or (proc.returncode and not (
+                        field == "state" and data.get("BackendState") == "NeedsLogin")):
                     result["tailscale"][field] = "unavailable"
                     continue
-                data = json.loads(proc.stdout)
                 if field == "state":
                     result["tailscale"].update(state=str(data.get("BackendState") or "unknown"),
                                                peers=len(data.get("Peer") or {}))
                 else:
                     result["tailscale"]["routes"] = "present" if data.get("Web") or data.get("TCP") else "none observed"
-            except (OSError, ValueError, subprocess.TimeoutExpired):
+            except (OSError, TypeError, ValueError, subprocess.TimeoutExpired):
                 result["tailscale"][field] = "unavailable"
     try:
         cfg = home / ".ssh" / "config"
@@ -48,3 +59,36 @@ def inventory(home: Path) -> dict[str, Any]:
     except OSError:
         result["ssh_config"] = "unavailable"
     return result
+
+
+def verify_cloudflare_config(path: Path, host: str, port: int) -> None:
+    """Delegate YAML and route matching to cloudflared without launching a tunnel."""
+    if not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
+        raise ValueError("Select a readable Cloudflare configuration smaller than 2 MiB")
+    binary = find_cloudflared()
+    if not binary:
+        raise ValueError("cloudflared is required to validate the existing YAML")
+    from config import HOSTNAME_RE
+
+    if not HOSTNAME_RE.fullmatch(host) or "." not in host:
+        raise ValueError("Provide the existing hostname with --host")
+    prefix = [binary, "tunnel", "--config", str(path), "ingress"]
+    # Report only the predeclared route, never arbitrary YAML or credentials.
+    def check(*args):
+        try:
+            result = subprocess.run([*prefix, *args], stdin=subprocess.DEVNULL, capture_output=True,
+                                    timeout=10, text=True, errors="replace")
+        except (OSError, subprocess.TimeoutExpired):
+            raise ValueError("Cloudflare configuration validation unavailable") from None
+        if result.returncode:
+            raise ValueError("cloudflared rejected this ingress configuration")
+        return result.stdout
+
+    check("validate")
+    for route in ("/admin", "/admin/login", "/admin/static/app.js", "/api/admin/session", "/mcp", "/healthz",
+                  "/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server",
+                  "/oauth/authorize", "/oauth/token", "/oauth/register", "/oauth/revoke"):
+        matched = check("rule", "https://" + host + route)
+        service = re.search(r"(?m)^\s*service:\s*(\S+)", matched)
+        if not service or service[1].rstrip("/") not in {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}:
+            raise ValueError(f"Cloudflare rule for {route} must point at the gateway on loopback port {port}")

@@ -96,7 +96,7 @@ class FakeSshStore:
         self.names: list[str] = []
 
     def list(self):
-        return [{"name": n} for n in self.names]
+        return [next((row for row in self.upserts if row["name"] == n), {"name": n}) for n in self.names]
 
     def upsert(self, **fields):
         if fields["name"] in self.fail_once:
@@ -150,6 +150,28 @@ class ScenarioBase(unittest.TestCase):
 
 # ------------------------------------------------------------------------------ S0-S2 listing
 class ListingScenarios(ScenarioBase):
+    def test_generic_tailscale_hostname_uses_magicdns_label(self):
+        self.runner.set_tailscale({"BackendState": "Running", "Peer": {
+            "peer-a": {"HostName": "localhost", "DNSName": "iphone.example.ts.net.", "Online": True},
+            "peer-b": {"HostName": "localhost.localdomain", "DNSName": "ipad.example.ts.net.", "Online": False},
+        }})
+        snap = self.scanner([scan.TailscaleProvider()]).list_hosts()
+        names = self.by_name(snap)
+        self.assertIn("iphone", names)
+        self.assertIn("ipad", names)
+        self.assertNotIn("localhost", names)
+
+    def test_local_listing_refresh_coalesces_within_ttl(self):
+        self.runner.set_tailscale(TS_RUNNING)
+        sc = self.scanner([scan.TailscaleProvider()])
+        sc.list_if_stale()
+        sc.list_if_stale()
+        self.assertEqual(len(self.runner.of("tailscale")), 1)
+        self.clock.now += 61
+        sc.list_if_stale()
+        self.assertEqual(len(self.runner.of("tailscale")), 2)
+        self.assertEqual(self.runner.of("ssh"), [])
+
     def test_D01_fresh_machine_no_provider_no_ssh_config(self):
         providers = [scan.TailscaleProvider(), scan.MeshProvider(detector=lambda e: {"state": "missing_binary"}),
                      scan.SshConfigProvider()]
@@ -208,7 +230,13 @@ class ListingScenarios(ScenarioBase):
         worker = scan.candidate("worker", "lab1", name="lab1", env=env, addresses=["100.101.0.10"],
                                 confidence="registered", extra={"worker": {"installed": True, "target": "lab1"}})
         providers = [scan.TailscaleProvider(), scan.SshConfigProvider(), scan.StaticProvider("worker", lambda e: [worker])]
-        snap = self.scanner(providers).list_hosts()
+        scanner = self.scanner(providers)
+        snap = scanner.list_hosts()
+        matches = [h for h in snap["hosts"] if "100.101.0.10" in h["addresses"]]
+        self.assertEqual(len(matches), 3)
+        self.assertTrue(any(c["kind"] == "shared_address" for c in snap["conflicts"]))
+        linked = scanner.link_hosts([h["id"] for h in matches])
+        snap = scanner.snapshot()
         matches = [h for h in snap["hosts"] if "100.101.0.10" in h["addresses"]]
         self.assertEqual(len(matches), 1)
         host = matches[0]
@@ -216,6 +244,23 @@ class ListingScenarios(ScenarioBase):
         self.assertTrue(host["managed"])
         self.assertEqual(host["state"], "existing")  # already managed: no second installation offered
         self.assertEqual(host["ssh"]["port"], 6722)
+        self.assertEqual(len(host["endpoints"]), 3)
+        self.assertEqual(host["axes"], {})
+        scanner.unlink_mapping(linked["mapping"]["id"])
+        matches = [h for h in scanner.snapshot()["hosts"] if "100.101.0.10" in h["addresses"]]
+        self.assertEqual(len(matches), 3)
+
+    def test_reused_alias_breaks_link_without_reviving_stale_sources(self):
+        self.runner.set_tailscale(TS_RUNNING)
+        key = "/home/tester/.ssh/config"
+        self.files[key] = "Host lab1\n    HostName 100.101.0.10\n"
+        scanner = self.scanner([scan.TailscaleProvider(), scan.SshConfigProvider()])
+        linked = scanner.link_hosts([h["id"] for h in scanner.list_hosts()["hosts"] if "100.101.0.10" in h["addresses"]])
+        self.assertEqual(len(linked["mapping"]["members"]), 2)
+        self.files[key] = "Host lab1\n    HostName 192.0.2.48\n"
+        changed = scanner.list_hosts()
+        self.assertFalse(any(h.get("identity_status") == "linked" for h in changed["hosts"]))
+        self.assertTrue(any(h["addresses"] == ["192.0.2.48"] for h in changed["hosts"]))
 
     def test_D13_same_short_name_on_different_networks(self):
         self.runner.set_tailscale(TS_RUNNING)
@@ -469,6 +514,36 @@ class ProbeScenarios(ScenarioBase):
         sc.list_hosts()
         fresh_id = self.by_name(sc.snapshot())["fresh"]["id"]
         self.assertEqual(len(sc.plan_enrollment([fresh_id], ssh_store=store)["blocked"]), 1)
+
+    def test_apply_revalidates_freshness_route_and_name_ownership(self):
+        for reason in ("expired", "changed", "claimed"):
+            with self.subTest(reason=reason):
+                sc = self.scanner(state=reason + ".json")
+                sc.add_manual(host="192.0.2.10", label="lab1")
+                sc.list_hosts()
+                hid = self.probe_one(sc, "lab1")["id"]
+                store, workers = FakeSshStore(), FakeWorkers()
+                plan = sc.plan_enrollment([hid], ssh_store=store)
+                if reason == "expired":
+                    self.clock.now += scan.DEFAULT_LIMITS["observation_ttl"] + 1
+                elif reason == "changed":
+                    sc.state["hosts"][hid]["ssh"]["endpoint"] = "192.0.2.99"
+                else:
+                    store.names.append("lab1")
+                result = sc.apply_enrollment(plan["id"], ssh_store=store, workers=workers)
+                self.assertEqual(result["status"], "partial")
+                self.assertEqual(result["results"][0]["outcome"], "blocked")
+                self.assertFalse(store.upserts)
+                self.assertFalse(workers.installed)
+
+    def test_plan_refuses_different_target_with_the_same_name(self):
+        sc = self.manual_scanner()
+        host = self.probe_one(sc, "lab1")
+        store = FakeSshStore()
+        store.upsert(name="lab1", host="192.0.2.99", port=22, user="someone")
+        plan = sc.plan_enrollment([host["id"]], ssh_store=store)
+        self.assertTrue(plan["blocked"])
+        self.assertEqual(plan["steps"], [])
 
     def test_D16_apply_checkpoint_and_restart_recovery(self):
         sc = self.scanner()

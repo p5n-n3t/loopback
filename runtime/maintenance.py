@@ -179,6 +179,32 @@ def doctor(ctx: Any, deep: bool = False) -> list[dict[str, Any]]:
                           f"Running Python {platform.python_version()}",
                           None if py_ok else "Loopback targets Python 3.11+; upgrade the interpreter"))
 
+    # A successful inventory is distinct from a working automation session.
+    from optional_tools import inspect_tools
+
+    inventory = inspect_tools(ctx)
+    for kind in ("browser", "desktop"):
+        info = inventory[kind]
+        last = info.get("last_verification") or {}
+        usable = last.get("ok") if kind == "browser" else info["available"]
+        verdict = "FAIL" if usable is False or not info["executable"] else "PASS" if usable is True else "UNKNOWN"
+        allowed = info["permission"]
+        detail = (f"{inventory['platform']} · {info['executable'] or 'not installed'} · version {info['version'] or 'unknown'}"
+                  f" · policy {'enabled' if allowed else 'disabled'} · usability {verdict}")
+        if kind == "desktop":
+            detail += f" · {info['reason'] or info['session']} · screenshot {'ready' if info['screenshot'] else 'unavailable'}"
+        else:
+            detail += f" · engine {info['engine'] or 'not detected on PATH'}"
+        if verdict != "PASS" and allowed:
+            check = _warn(kind + "_inventory", detail, "See docs/OPTIONAL-DEPENDENCIES.md.")
+        else:
+            check = _ok(kind + "_inventory", detail)
+        checks.append({**check, "capability": verdict, "permission": allowed})
+    packages = inventory["documents"]
+    installed = all(packages.values())
+    checks.append(_check("document_packages", installed, "ok" if installed else "warning",
+                         ", ".join(f"{k} {v or 'missing'}" for k, v in packages.items()), None if installed else "loopback repair"))
+
     # -- config.json valid ----------------------------------------------------
     try:
         import config as config_module
@@ -327,7 +353,7 @@ def doctor(ctx: Any, deep: bool = False) -> list[dict[str, Any]]:
 
     # -- public health ----------------------------------------------------------
     if httpx is not None:
-        for host in ctx.config.public_hosts():
+        for host in ctx.config.public_authorities():
             try:
                 resp = httpx.get(f"https://{host}/healthz", timeout=8)
                 ok = resp.status_code == 200
@@ -397,11 +423,11 @@ def doctor(ctx: Any, deep: bool = False) -> list[dict[str, Any]]:
         checks.append(_warn("version_file", f"could not compare versions: {exc}"))
 
     # -- python packages importable --------------------------------------------
-    for pkg in ("mcp", "starlette", "uvicorn", "jwt", "httpx"):
+    for pkg in ("mcp", "starlette", "uvicorn", "jwt", "httpx") + (("docx", "openpyxl", "pypdf") if deep else ()):
         try:
             __import__(pkg)
             checks.append(_ok(f"package:{pkg}", f"{pkg} importable"))
-        except ImportError as exc:
+        except (ImportError, OSError) as exc:
             checks.append(_error(f"package:{pkg}", f"{pkg} not importable: {exc}", "Reinstall the venv (loopback install)"))
 
     if deep:
@@ -453,8 +479,9 @@ def _doctor_deep(ctx: Any) -> list[dict[str, Any]]:
                 checks.append(_warn(f"ssh_probe:{name}", f"probe failed: {exc}"))
 
     # -- certificate expiry + DNS for public hosts --------------------------
-    for host in ctx.config.public_hosts():
-        checks.append(_cert_expiry_check(host))
+    for authority in ctx.config.public_authorities():
+        host, _, port = authority.partition(":")
+        checks.append(_cert_expiry_check(host, int(port or 443)))
         checks.append(_dns_check(host))
 
     # -- time skew --------------------------------------------------------
@@ -527,10 +554,10 @@ def _mcp_e2e_check(ctx: Any) -> dict[str, Any]:
                 pass
 
 
-def _cert_expiry_check(host: str) -> dict[str, Any]:
+def _cert_expiry_check(host: str, port: int = 443) -> dict[str, Any]:
     try:
         ctx_ssl = ssl.create_default_context()
-        with socket.create_connection((host, 443), timeout=6) as sock:
+        with socket.create_connection((host, port), timeout=6) as sock:
             with ctx_ssl.wrap_socket(sock, server_hostname=host) as tls:
                 cert = tls.getpeercert()
         not_after = cert.get("notAfter") if cert else None
@@ -777,7 +804,7 @@ class BackupManager:
         except Exception:  # noqa: BLE001
             pass
         size = archive_path.stat().st_size
-        return {"path": str(archive_path), "size": size, "created_at": created_at, "files": included}
+        return {"name": safe_name, "path": str(archive_path), "size": size, "created_at": created_at, "files": included}
 
     @staticmethod
     def _sqlite_snapshot(src: Path, dest: Path) -> bool:
@@ -824,41 +851,96 @@ class BackupManager:
         return out
 
     def restore(self, name: str, confirm: bool) -> dict[str, Any]:
-        if not confirm:
+        """Restore validated settings and policy. Full archive recovery is offline."""
+        from config import _deep_merge, default_config, validate
+        from policy import default_policy, validate_policy
+
+        if confirm is not True:
             raise ValueError("restore requires confirm=true")
-        safe_name = re.sub(r"[^A-Za-z0-9_.-]", "-", name)
-        archive_path = self.backup_dir / f"{safe_name}.tar.gz"
-        if not archive_path.is_file():
-            raise KeyError(f"no backup named {name!r}")
-        cfg_dir = Path(self.ctx.cfg_dir)
-        safety = self.create(name=f"pre-restore-{int(time.time())}", reason="pre-restore-safety")
-        restored: list[str] = []
-        extract_filter = getattr(tarfile, "data_filter", None)
-        with tarfile.open(archive_path, "r:gz") as tar:
-            for member in tar.getmembers():
-                member_path = Path(member.name)
-                if member_path.is_absolute() or ".." in member_path.parts:
-                    continue
-                if member.name not in _BACKUP_MEMBERS and not member.name.startswith("skills/"):
-                    continue
-                if not (member.isreg() or member.isdir()):
-                    continue
-                if extract_filter is not None:
-                    tar.extract(member, path=cfg_dir, filter=extract_filter)
-                else:
-                    tar.extract(member, path=cfg_dir)
-                restored.append(member.name)
-                target = cfg_dir / member.name
-                if target.is_file() and member.name in _BACKUP_MEMBERS:
-                    try:
-                        os.chmod(target, 0o600)
-                    except OSError:
-                        pass
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+            raise ValueError("invalid backup name")
+        arc = self.backup_dir / f"{name}.tar.gz"
+        if arc.is_symlink() or not arc.is_file():
+            raise KeyError("backup unavailable")
+        wanted = ("config.json", "policy.json")
         try:
-            self.ctx.audit.record("admin.backup_restore", "ok", detail={"name": safe_name, "files": len(restored)})
-        except Exception:  # noqa: BLE001
-            pass
-        return {"restored": restored, "safety_backup": safety["path"], "name": safe_name}
+            raw: dict[str, bytes] = {}
+            with tarfile.open(arc, "r:gz") as tar:
+                for m in tar:
+                    if m.name not in wanted:
+                        continue
+                    if m.name in raw:
+                        raise ValueError(f"duplicate member {m.name!r}")
+                    if not m.isreg():
+                        raise ValueError(f"non-regular file {m.name!r}")
+                    if m.size > 4 << 20:
+                        raise ValueError(f"oversized {m.name!r}")
+                    fh = tar.extractfile(m)
+                    if fh is None:
+                        raise ValueError(f"unreadable {m.name!r}")
+                    raw[m.name] = fh.read()
+
+            if not raw:
+                raise ValueError("backup contains neither config.json nor policy.json")
+
+        except (tarfile.TarError, EOFError) as exc:
+            raise ValueError("invalid backup archive") from exc
+
+        cfg, policy = self.ctx.config, self.ctx.policy
+        protected = {
+            "config.json": ("schema_version", "bind", "port", "public_host", "ingress", "auth",
+                            "sandbox", "shell", "shield", "mesh_setup"),
+            "policy.json": ("sandbox_required",),
+        }
+        stores = {"config.json": (cfg, default_config, validate, cfg.load),
+                  "policy.json": (policy, default_policy, validate_policy, policy.reload)}
+        with cfg._lock, policy._lock:
+            originals = {}
+            for key, data in raw.items():
+                store, defaults, validate_data, _ = stores[key]
+                path = Path(self.ctx.cfg_dir) / key
+                if path.is_symlink():
+                    raise ValueError(f"cannot restore linked {key}")
+                originals[key] = path.read_bytes() if path.exists() else None
+                try:
+                    obj = json.loads(data.decode("utf-8"))
+                    if not isinstance(obj, dict) or not obj:
+                        raise ValueError
+                    obj = _deep_merge(defaults(), obj) if key == "config.json" else {**defaults(), **obj}
+                    if validate_data(obj):
+                        raise ValueError
+                except (ValueError, AttributeError, TypeError, RecursionError) as exc:
+                    raise ValueError(f"invalid {key} in backup") from exc
+                fallback = defaults()
+                for field in protected[key]:
+                    if obj.get(field, fallback.get(field)) != store.data.get(field, fallback.get(field)):
+                        raise ValueError(f"{field} differs. Use loopback restore offline.")
+
+            safety = self.create(reason="pre-restore-safety")
+            restored: list[str] = []
+            try:
+                for key in wanted:
+                    if key in raw:
+                        _atomic_write_bytes(Path(self.ctx.cfg_dir) / key, raw[key])
+                        restored.append(key)
+                for key in restored:
+                    stores[key][3]()
+            except Exception as exc:
+                failed = []
+                for key in reversed(restored):
+                    path = Path(self.ctx.cfg_dir) / key
+                    try:
+                        if originals[key] is None:
+                            path.unlink(missing_ok=True)
+                        else:
+                            _atomic_write_bytes(path, originals[key])
+                        stores[key][3]()
+                    except Exception:
+                        failed.append(key)
+                if failed:
+                    raise RuntimeError(f"recovery needed for {failed} from {safety['name']}") from exc
+                raise ValueError("restore failed, previous files recovered") from exc
+        return {"restored": restored, "safety_backup": safety["path"], "name": name}
 
     def prune(self, keep: int | None = None) -> list[str]:
         mt = self.ctx.config.data.get("maintenance", {}) or {}
@@ -1274,6 +1356,10 @@ class MaintenanceManager:
         import asyncio
 
         mt = self.ctx.config.data.get("maintenance", {}) or {}
+
+        ingress = getattr(self.ctx, "ingress", None)
+        if ingress is not None and hasattr(ingress, "recover_cloudflare"):
+            await asyncio.to_thread(self._guarded_sync, "cloudflare_recovery", ingress.recover_cloudflare)
 
         probe_interval = int(mt.get("probe_interval_seconds", 60) or 0)
         if probe_interval > 0 and self.ctx.topology is not None and now - self._last_run.probe_refresh >= probe_interval:

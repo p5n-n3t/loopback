@@ -1,6 +1,6 @@
 {
   "name": "loopback-mcp",
-  "version": "4.0.1",
+  "version": "4.1.0",
   "description": "Installer and launcher for Loopback, a self-hostable MCP control plane for computers and servers.",
   "keywords": [
     "mcp",

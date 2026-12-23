@@ -29,6 +29,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+from machine_identity import route_binding
+
 STATUSES = ["healthy", "degraded", "unreachable", "auth_failed", "disconnected", "untested", "stale"]
 MAX_ROWS_PER_EDGE = 2000
 NODE_KINDS = ("remote-physical", "remote-vm", "container", "local-computer", "gateway", "unknown")
@@ -216,6 +218,10 @@ class TopologyBuilder:
         self.node_meta = NodeMetaStore(ctx.cfg_dir)
         self._last_prune = 0.0
         self.last_refresh_ms: int | None = None
+        self._refresh_tasks: dict[asyncio.AbstractEventLoop, asyncio.Task] = {}
+        from traffic import TrafficSampler
+
+        self.traffic = TrafficSampler()
 
     # ---------------------------------------------------------------- paths / config
     @property
@@ -255,7 +261,15 @@ class TopologyBuilder:
             return
         with self._lock:
             data = self.state()
-            data.update(results)
+            for edge_id, probe in results.items():
+                previous = data.get(edge_id) or {}
+                if probe.get("route_binding"):
+                    same = probe["route_binding"] == previous.get("route_binding")
+                    recent = previous.get("recent_success", []) if same else []
+                    if not isinstance(recent, list):
+                        recent = []
+                    probe = {**probe, "recent_success": [*recent[-7:], probe.get("status") == "healthy"]}
+                data[edge_id] = probe
             # Bound the file: drop edges that no longer exist in the graph (keep current results).
             known = {e["id"] for e in self._edge_skeletons()} | set(results)
             data = {k: v for k, v in data.items() if k in known}
@@ -544,11 +558,17 @@ class TopologyBuilder:
                           "detail": {"note": "tailscaled terminates TLS and proxies to the local listener"}})
 
         # SSH targets -------------------------------------------------------
-        for t in self._ssh_targets():
+        ssh_targets = self._ssh_targets()
+        for t in ssh_targets:
             name = t["name"]
             node_id, edge_id = f"ssh:{name}", f"gateway->ssh:{name}"
             probe = t.get("last_probe") or {}
             stored = state.get(edge_id)
+            binding = route_binding("ssh", t)
+            if probe.get("route_binding") not in (None, binding):
+                probe = {}
+            if stored and stored.get("route_binding") not in (None, binding):
+                stored = None
             if stored and float(stored.get("checked_at") or 0) > float(probe.get("checked_at") or 0):
                 probe = {**probe, **stored}
             remote = probe.get("remote") or {}
@@ -579,6 +599,8 @@ class TopologyBuilder:
             parts = urlsplit(url)
             via = infer_via(parts.hostname or "", None, resolve=False)
             stored = state.get(edge_id) or {}
+            if stored.get("route_binding") not in (None, route_binding("node", n)):
+                stored = {}
             dn, grp = label_for(node_id, meta.get("display_name"), meta.get("group"))
             nodes.append({
                 "id": node_id, "type": "loopback-node", "kind": meta.get("kind") or "unknown", "label": name,
@@ -593,6 +615,94 @@ class TopologyBuilder:
                           "proxied": False, "jobs_running": jobs.get(name, 0),
                           **self._status(stored or None, disabled=not bool(n.get("enabled", True))),
                           "detail": {"via": via}})
+
+        # Unmanaged candidates are inventory observations, not registered targets.
+        # Read only the staged discovery snapshot; do not probe or enroll here.
+        scanner = getattr(ctx, "scanner", None)
+        candidates = scanner.snapshot() if scanner is not None else {}
+        existing = {n["id"]: n for n in nodes}
+        aliases = {}
+        for target in ssh_targets:
+            if target.get("use_ssh_config"):
+                aliases.setdefault(str(target.get("host") or ""), []).append("ssh:" + target["name"])
+        visible = candidates.get("hosts", [])
+        measured = self.traffic.cached()
+        from traffic import unknown
+        name_counts: dict[str, int] = {}
+        for item in visible:
+            if item.get("id") != "local" and not item.get("excluded"):
+                key = str(item.get("display_name") or "").casefold()
+                name_counts[key] = name_counts.get(key, 0) + 1
+        for host in visible:
+            if host.get("id") == "local" or host.get("excluded") or host.get("state") == "excluded":
+                continue
+            provider_ids = host.get("provider_ids") or {}
+            provider_records = host.get("provider_record_ids") or {p: [key] for p, key in provider_ids.items()}
+            registered = {f"ssh:{key}" for p in ("ssh_target", "worker") for key in provider_records.get(p, [])} & existing.keys()
+            registered |= {f"node:{key}" for key in provider_records.get("mcp_node", [])} & existing.keys()
+            peers = [source for source in host.get("sources", []) if source.get("provider") == "tailscale"]
+            traffic = [(source, measured.get((source.get("account"), source.get("record_id")), unknown()))
+                       for source in peers]
+            # Keep original endpoint nodes for compatibility. Owner-linked nodes
+            # carry the common machine ID and endpoint list for reconciliation.
+            # An explicitly registered SSH alias is the same configuration record.
+            # A matching short hostname alone is NOT proof of physical identity.
+            if set(provider_ids) == {"ssh_config"}:
+                registered.update(aliases.get(str(provider_ids["ssh_config"]), []))
+            if registered:
+                for target_id in sorted(registered):
+                    detail = existing[target_id]["detail"]
+                    detail.update(machine_id=host["id"], identity_status=host.get("identity_status"),
+                                  endpoints=host.get("endpoints") or [])
+                    detail.setdefault("discovery_observations", []).append({
+                        "providers": sorted(provider_ids), "addresses": host.get("addresses") or [],
+                        "state": host.get("state"), "online_reported": host.get("online"),
+                        "observed_at": host.get("last_listed"),
+                    })
+                # Represent a Tailscale peer route separately from an SSH or
+                # MCP edge so measured bytes never imply application traffic.
+                primary = sorted(registered)[0]
+                for source, rate in traffic:
+                    edges.append({"id": "traffic:" + str(source.get("endpoint_id") or source.get("record_id")),
+                                  "from": "gateway", "to": primary, "transport": "tailscale",
+                                  "protocol": "inventory", "exposure": "tailnet", "status": "untested",
+                                  "direct": False, "proxied": False, "traffic": rate,
+                                  "detail": {"note": "Local peer counter measurement"}})
+                continue
+            if host.get("managed") and not provider_ids:
+                continue
+            node_id = "candidate:" + str(host["id"])
+            name = str(host.get("display_name") or host["id"])
+            state_name = host.get("state") or "new"
+            source = "Tailscale" if "tailscale" in provider_ids else "SSH alias" if "ssh_config" in provider_ids else "Discovery"
+            if name_counts.get(name.casefold(), 0) > 1 or any(n.get("label", "").casefold() == name.casefold() for n in existing.values()):
+                name += " · " + source
+            status = "stale" if state_name == "stale" else "disconnected" if host.get("online") is False else "untested"
+            dn, grp = label_for(node_id, None, "discovered")
+            nodes.append({
+                "id": node_id, "type": "remote-host", "kind": host.get("kind") or "unknown",
+                "label": name, "display_name": dn, "group": grp, "status": status,
+                "ownership": "external",
+                "detail": {"hostname": name, "os": host.get("os"), "addresses": host.get("addresses") or [],
+                           "providers": sorted(provider_ids), "discovery_state": state_name,
+                           "online_reported": host.get("online"), "observed_at": host.get("last_listed"),
+                           "managed": False, "machine_id": host["id"], "identity_status": host.get("identity_status"),
+                           "endpoints": host.get("endpoints") or [], "conflicts": host.get("conflicts") or [],
+                           "note": "Discovered candidate; reachability and management access not verified."},
+            })
+            edges.append({"id": f"gateway->{node_id}", "from": "gateway", "to": node_id,
+                          "transport": "tailscale" if "tailscale" in provider_ids else "discovery",
+                          "protocol": "inventory", "exposure": "tailnet" if "tailscale" in provider_ids else "unknown",
+                          "status": status, "direct": False, "proxied": False,
+                          **({"traffic": traffic[0][1]} if len(traffic) == 1 else {}),
+                          "detail": {"note": "Provider visibility only; not a verified connection."}})
+            if len(traffic) > 1:
+                for source, rate in traffic:
+                    edges.append({"id": "traffic:" + str(source.get("endpoint_id") or source.get("record_id")),
+                                  "from": "gateway", "to": node_id, "transport": "tailscale",
+                                  "protocol": "inventory", "exposure": "tailnet", "status": status,
+                                  "direct": False, "proxied": False, "traffic": rate,
+                                  "detail": {"note": "Local peer counter measurement"}})
 
         # Workers report process health and payload counters separately from SSH control.
         manager = getattr(ctx, "workers", None)
@@ -711,7 +821,7 @@ class TopologyBuilder:
 
     # ---------------------------------------------------------------- probing
     async def probe_node(self, name: str, timeout: float = 8.0, *, store: bool = True) -> dict[str, Any]:
-        """Probe a Loopback node with an MCP ``initialize`` request.
+        """Read the authenticated MCP handshake and tool catalog without invoking a tool.
 
         Returns ``{status, latency_ms, error, checked_at, remote:{server_name,
         server_version, protocol_version, url}}``. Raises KeyError for unknown nodes.
@@ -720,6 +830,11 @@ class TopologyBuilder:
         import httpx
 
         node, token = self.ctx.fleet.get(name)
+        from route_selection import node_exclusion
+
+        if node_exclusion(self.ctx, name, node) or not node.get("enabled", True):
+            return {"status": "excluded", "checked_at": time.time(), "latency_ms": None,
+                    "error": "Node disabled or excluded by current discovery policy", "remote": {}}
         url = str(node.get("url") or "")
         headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json",
                    "MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "User-Agent": f"loopback-gateway/{self.ctx.version}"}
@@ -729,31 +844,49 @@ class TopologyBuilder:
                 "params": {"protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {},
                            "clientInfo": {"name": "loopback-gateway-probe", "version": self.ctx.version or "4"}}}
         result: dict[str, Any] = {"status": "error", "latency_ms": None, "error": None, "checked_at": None,
+                                  "route_binding": route_binding("node", node), "can_execute": None,
                                   "remote": {"url": safe_url(url)}}
         started = time.monotonic()
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
+            async with asyncio.timeout(timeout), httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
                                          follow_redirects=False) as client:
                 info: dict[str, Any] | None = None
                 async with client.stream("POST", url, json=body, headers=headers) as resp:
                     status_code = resp.status_code
                     session_id = resp.headers.get("mcp-session-id")
-                    raw = b""
                     if 200 <= status_code < 300:
-                        async for chunk in resp.aiter_bytes():
-                            raw += chunk
-                            if b"serverInfo" in raw:
-                                info = _parse_initialize(raw.decode("utf-8", errors="replace"))
-                                if info is not None:
-                                    break
-                            if len(raw) > 262144:
-                                break
+                        hello = await _rpc_result(resp, 1)
+                        server = hello.get("serverInfo")
+                        if isinstance(server, dict) and server.get("name"):
+                            info = {"server_name": _clip(server["name"], 80),
+                                    "server_version": _clip(server.get("version"), 40),
+                                    "protocol_version": _clip(hello.get("protocolVersion"), 20)}
                 result["latency_ms"] = int((time.monotonic() - started) * 1000)
                 if session_id:
-                    try:  # politely end the probe session; failures are irrelevant
-                        await client.delete(url, headers={**headers, "Mcp-Session-Id": session_id}, timeout=3.0)
-                    except httpx.HTTPError:
-                        pass
+                    headers["Mcp-Session-Id"] = session_id
+                try:
+                    if info:
+                        notice = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+                        async with client.stream("POST", url, json=notice, headers=headers) as ack:
+                            status_code = ack.status_code
+                        if 200 <= status_code < 300:
+                            listing = {"jsonrpc": "2.0", "method": "tools/list", "params": {}, "id": 2}
+                            async with client.stream("POST", url, json=listing, headers=headers) as catalog:
+                                status_code = catalog.status_code
+                                if 200 <= status_code < 300:
+                                    tools = (await _rpc_result(catalog, 2)).get("tools")
+                                    if isinstance(tools, list):
+                                        execution = [t for t in tools if isinstance(t, dict) and t.get("name") == "execute"]
+                                        metadata = execution[0].get("_meta") if len(execution) == 1 else {}
+                                        if isinstance(metadata, dict) and type(metadata.get("loopback/executable")) is bool:
+                                            result["can_execute"] = metadata["loopback/executable"]
+                finally:
+                    if session_id:
+                        try:
+                            async with client.stream("DELETE", url, headers=headers, timeout=3.0):
+                                pass
+                        except httpx.HTTPError:
+                            pass
             if status_code in (401, 403):
                 result.update(status="auth_failed", error=f"HTTP {status_code}: node rejected the gateway credential")
             elif 200 <= status_code < 300:
@@ -765,7 +898,7 @@ class TopologyBuilder:
             else:
                 result.update(status="unreachable" if status_code in (502, 503, 504) else "degraded",
                               error=f"HTTP {status_code}")
-        except httpx.TimeoutException:
+        except (TimeoutError, httpx.TimeoutException):
             result.update(status="degraded", error=f"timed out after {timeout}s")
         except (httpx.ConnectError, httpx.NetworkError) as exc:
             result.update(status="unreachable", error=_clip(str(exc) or exc.__class__.__name__))
@@ -843,8 +976,30 @@ class TopologyBuilder:
         return out
 
     async def refresh(self) -> dict[str, Any]:
-        """Probe every configured edge (concurrency 4), persist results, return :meth:`build`."""
+        """Share the same batch across the maintenance timer and concurrent dashboard requests."""
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            task = self._refresh_tasks.get(loop)
+            if task is None or task.done():
+                task = loop.create_task(self._refresh_once())
+                self._refresh_tasks[loop] = task
+                task.add_done_callback(self._finish_refresh)
+        # A disconnected HTTP client cannot cancel the refresh for other waiters.
+        return await asyncio.shield(task)
+
+    def _finish_refresh(self, task: asyncio.Task) -> None:
+        with self._lock:
+            if self._refresh_tasks.get(task.get_loop()) is task:
+                del self._refresh_tasks[task.get_loop()]
+        if not task.cancelled():
+            task.exception()  # observe failures even if every caller disconnected
+
+    async def _refresh_once(self) -> dict[str, Any]:
+        """Probe registered edges with at most four tasks in flight and persist one sample per edge."""
         started = time.monotonic()
+        scanner = getattr(self.ctx, "scanner", None)
+        if scanner is not None:
+            await asyncio.to_thread(scanner.list_if_stale)
         sem = asyncio.Semaphore(4)
         results: dict[str, dict[str, Any]] = {}
 
@@ -905,19 +1060,33 @@ class TopologyBuilder:
         return self.build()
 
 
-def _parse_initialize(text: str) -> dict[str, Any] | None:
-    """Extract serverInfo from a JSON or SSE ``initialize`` response."""
-    candidates = [text]
-    if "data:" in text:
-        candidates = [line[5:].strip() for line in text.splitlines() if line.startswith("data:")] + candidates
-    for chunk in candidates:
+async def _rpc_result(response: Any, request_id: int) -> dict[str, Any]:
+    """Read one matching JSON-RPC result from bounded JSON or event-stream data."""
+    def decode(payload: bytes) -> dict[str, Any] | None:
         try:
-            doc = json.loads(chunk)
-        except (json.JSONDecodeError, ValueError):
-            continue
-        res = doc.get("result") if isinstance(doc, dict) else None
-        if isinstance(res, dict) and isinstance(res.get("serverInfo"), dict):
-            info = res["serverInfo"]
-            return {"server_name": _clip(info.get("name"), 80), "server_version": _clip(info.get("version"), 40),
-                    "protocol_version": _clip(res.get("protocolVersion"), 20)}
-    return None
+            doc = json.loads(payload)
+        except (ValueError, UnicodeError, RecursionError):
+            return None
+        if (isinstance(doc, dict) and doc.get("jsonrpc") == "2.0" and type(doc.get("id")) is int
+                and doc["id"] == request_id and isinstance(doc.get("result"), dict)):
+            return doc["result"]
+        return None
+
+    sse = response.headers.get("content-type", "").lower().startswith("text/event-stream")
+    buf = bytearray()
+    size = 0
+    async for chunk in response.aiter_bytes():
+        size += len(chunk)
+        if size > 262144:
+            return {}
+        buf.extend(chunk)
+        if sse and b"\n" in chunk:
+            while b"\n" in buf:
+                line, _, buf = buf.partition(b"\n")
+                if line.startswith(b"data:"):
+                    result = decode(line[5:].strip())
+                    if result is not None:
+                        return result
+    if sse and buf.startswith(b"data:"):
+        buf = buf[5:]
+    return decode(buf) or {}

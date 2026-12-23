@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import asyncio
 import io
 import os
 from pathlib import Path
@@ -62,6 +63,18 @@ class StartupTests(unittest.TestCase):
             self.assertIn('Cloudflare connector running', output)
             self.assertEqual(self.up(start)[0], 0)
             self.assertEqual(self.ctx.ingress.cloudflared_pid(), pid)
+            # Simulate a connector crash while the gateway remains up. Run the
+            # actual maintenance tick with the other isolated fixture jobs disabled.
+            ingress = self.ctx.ingress
+            ingress._proc.terminate()
+            ingress._proc.wait(timeout=4)
+            ingress._retry_at = 0
+            asyncio.run(self.ctx.maintenance._run_due_jobs(0))
+            replacement = ingress.cloudflared_pid()
+            self.assertTrue(replacement)
+            self.assertNotEqual(replacement, pid)
+            asyncio.run(self.ctx.maintenance._run_due_jobs(0))
+            self.assertEqual(ingress.cloudflared_pid(), replacement)
             self.ctx.ingress.stop_cloudflare()
             self.assertEqual(self.up(start)[0], 0)
             self.assertNotEqual(self.ctx.ingress.cloudflared_pid(), pid)
@@ -85,8 +98,10 @@ class StartupTests(unittest.TestCase):
         original = self.conf.read_bytes()
         args = cli.build_parser().parse_args(['_helper', 'import-cloudflare', '--config-file', str(self.conf),
                                              '--host', 'loopback.example.com'])
-        with mock.patch.object(cli, 'load_ctx', return_value=self.ctx), contextlib.redirect_stdout(io.StringIO()):
+        with mock.patch.object(cli, 'load_ctx', return_value=self.ctx), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch('install_discovery.verify_cloudflare_config') as validate:
             self.assertEqual(cli.cmd_helper(args), 0)
+        validate.assert_called_once_with(self.conf.resolve(), 'loopback.example.com', self.ctx.config.port)
         saved = ConfigStore(identity.detect()).data['ingress']['cloudflare']
         self.assertTrue(saved['enabled'])
         self.assertEqual(saved['config_file'], str(self.conf))
@@ -132,8 +147,11 @@ class StartupTests(unittest.TestCase):
                     break
                 time.sleep(.01)
             self.assertEqual(self.ctx.ingress.cloudflared_pid(), processes[1].pid)
-            self.ctx.ingress.stop_cloudflare()
-            processes[1].wait(timeout=5)
+            # The exact match is discoverable but its external owner has not
+            # delegated termination rights to a fresh Loopback process.
+            result = self.ctx.ingress.stop_cloudflare(preserve_external=True)
+            self.assertFalse(result["stopped"])
+            self.assertIsNone(processes[1].poll())
             self.assertIsNone(processes[0].poll())
         finally:
             for proc in processes:

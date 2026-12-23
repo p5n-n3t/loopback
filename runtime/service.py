@@ -294,7 +294,7 @@ class ServiceManager:
 [Unit]
 Description=Loopback MCP gateway
 Wants=network-online.target
-After=network-online.target
+After=network-online.target loopback-tunnel.service
 
 [Service]
 Type=simple
@@ -364,7 +364,7 @@ WantedBy=default.target
             if out["ok"]:
                 self.standalone_path.unlink(missing_ok=True)
             out["detail"] = (restart.stderr or enable.stderr or reload.stderr or "").strip()[:500]
-            out["linger"] = self.enable_linger()
+            out["linger"] = self.linger_status()
             return out
         if manager == "launchd":
             backup = self.backup_unit()
@@ -404,18 +404,26 @@ WantedBy=default.target
         out["detail"] = (run.stderr or "").strip()[:500]
         return out
 
-    def enable_linger(self) -> str:
-        """Best-effort ``loginctl enable-linger`` (only when sudo works without a prompt)."""
+    def linger_status(self) -> str:
+        """Query persistence without acquiring privileges or changing login settings."""
         if not shutil.which("loginctl") or not self.username:
-            return "skipped: loginctl not available"
+            return "unknown"
         show = _run(["loginctl", "show-user", self.username, "-p", "Linger", "--value"], timeout=10)
-        if show.stdout.strip() == "yes":
-            return "already enabled"
-        if not shutil.which("sudo") or _run(["sudo", "-n", "true"], timeout=10).returncode != 0:
-            return (f"not enabled (needs root): run 'sudo loginctl enable-linger {self.username}' "
-                    "so Loopback starts at boot without a login")
-        res = _run(["sudo", "-n", "loginctl", "enable-linger", self.username], timeout=20)
-        return "enabled" if res.returncode == 0 else f"failed: {res.stderr.strip()[:200]}"
+        if show.returncode:
+            return "unknown"
+        return {"yes": "enabled", "no": "disabled"}.get(show.stdout.strip(), "unknown")
+
+    def enable_linger(self) -> str:
+        """Only called for an explicit installer request. Use normal OS authorization."""
+        state = self.linger_status()
+        if state != "disabled" or not shutil.which("sudo"):
+            return state
+        command = ["sudo", *([] if sys.stdin.isatty() else ["-n"]), "loginctl", "enable-linger", self.username]
+        try:
+            subprocess.run(command, timeout=120, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            return "unknown"
+        return self.linger_status()
 
     def uninstall_unit(self) -> dict[str, Any]:
         """Stop and remove the supervisor definition (keeps a backup copy)."""
@@ -651,39 +659,19 @@ WantedBy=default.target
 
 # ---------------------------------------------------------------- ingress companion
 def stop_legacy_tunnel(cfg_dir: Path | str, timeout: float = 8) -> bool:
-    """Stop a v3 cloudflared tracked by ``<cfg>/tunnel.pid`` (v4 uses cloudflared.pid).
+    """A v3 PID file alone cannot prove ownership of a running connector.
 
-    Only a process whose command line mentions ``cloudflared`` is signalled.
-    Returns True when a process was stopped.
+    A live connector matching the configured path is reused as external by
+    IngressManager. Remove obsolete markers only for processes that exited.
     """
     path = Path(cfg_dir) / "tunnel.pid"
     try:
         pid = int(path.read_text().strip())
+        if pid > 0 and not pid_alive(pid):
+            path.unlink()
     except (OSError, ValueError):
-        return False
-    stopped = False
-    if pid_alive(pid) and "cloudflared" in process_cmdline(pid):
-        stopped = True
-        if WINDOWS:
-            _run(["taskkill", "/PID", str(pid), "/T", "/F"])
-        else:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
-            deadline = time.monotonic() + timeout
-            while time.monotonic() < deadline and pid_alive(pid):
-                time.sleep(0.1)
-            if pid_alive(pid):
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except OSError:
-                    pass
-    try:
-        path.unlink()
-    except OSError:
         pass
-    return stopped
+    return False
 
 
 def start_ingress(ctx: Any) -> dict[str, Any]:

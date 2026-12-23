@@ -33,8 +33,10 @@ import sys
 import threading
 import time
 from pathlib import Path
-from ngrok_provider import NgrokMixin
+from ngrok_provider import NgrokMixin, process_identity
 from typing import Any
+
+from optional_tools import find_cloudflared
 
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
 TUNNEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
@@ -195,14 +197,16 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
-def _pid_is_cloudflared(pid: int) -> bool:
+def _dedicated_connector(pid: int | None) -> bool:
+    """Recognize our independently supervised systemd connector, not other tunnels."""
+    if not pid or not sys.platform.startswith("linux"):
+        return False
     try:
-        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
-        return b"cloudflared" in raw
+        groups = Path(f"/proc/{pid}/cgroup").read_text().splitlines()
+        return any(line.rsplit(":", 1)[-1].rstrip("/").endswith("/loopback-tunnel.service")
+                   for line in groups)
     except OSError:
-        pass
-    res = _run(["ps", "-p", str(pid), "-o", "command="], timeout=3)
-    return "cloudflared" in (res.get("stdout") or "")
+        return False
 
 
 def parse_serve_status(data: Any, https_port: int, local_port: int) -> dict[str, Any]:
@@ -249,6 +253,10 @@ class IngressManager(NgrokMixin):
         self.ctx = ctx
         self._lock = threading.RLock()
         self._proc: subprocess.Popen[Any] | None = None
+        self._log_start = 0
+        self._recover_config: dict[str, Any] | None = None
+        self._retry_at = 0.0
+        self._retry_delay = 30.0
         self._last_error: dict[str, str | None] = {"cloudflare": None, "tailscale": None}
 
     # ---------------------------------------------------------------- paths / config
@@ -361,7 +369,7 @@ class IngressManager(NgrokMixin):
         return out
 
     def apply_tailscale(self, enabled: bool, mode: str = "serve", https_port: int = 443,
-                        confirm_public: bool = False) -> dict[str, Any]:
+                        confirm_public: bool = False, *, use_sudo: bool = False) -> dict[str, Any]:
         """Configure Tailscale Serve/Funnel for Loopback's port only.
 
         Raises IngressError (a ValueError) on invalid input or command failure;
@@ -378,38 +386,40 @@ class IngressManager(NgrokMixin):
             raise IngressError("https_port must be 443, 8443 or 10000")
         if enabled and mode == "funnel" and not confirm_public:
             raise IngressError("Funnel exposes Loopback to the public internet. Resend with confirm_public=true to confirm")
-        prev = self._cfg("tailscale")
-        prev_port = int(prev.get("https_port") or 443)
         commands: list[dict[str, Any]] = []
         local = f"http://127.0.0.1:{self.local_port}"
         with self._lock:
-            if enabled and not shutil.which("tailscale"):
+            prev = self._cfg("tailscale")
+            prev_port = int(prev.get("https_port") or 443)
+            if (enabled or prev.get("enabled")) and not shutil.which("tailscale"):
                 raise IngressError("tailscale is not installed", self.diagnostics("tailscale"))
+            removed = False
             if enabled:
                 st = self._tailscale_status() or {}
                 if st.get("BackendState") != "Running":
                     raise IngressError(f"Tailscale backend is not running (state: {st.get('BackendState') or 'unknown'})",
                                        self.diagnostics("tailscale"))
-                current = self._serve_status(https_port)
-                self._assert_ts_ownership(https_port, allow_owned=bool(prev.get("enabled") and prev_port == https_port))
+                current = self._assert_ts_ownership(https_port, allow_owned=bool(prev.get("enabled") and prev_port == https_port))
                 # Turn off our previous handler if the port moved.
                 if prev.get("enabled") and prev_port != https_port:
-                    commands += self._ts_off(prev_port)
-                if mode == "serve" and current.get("funnel_active"):
-                    commands.append(_cmd_summary(_run(["tailscale", "funnel", f"--https={https_port}", "off"])))
-                res = _run(["tailscale", mode, "--bg", f"--https={https_port}", local], timeout=30)
-                commands.append(_cmd_summary(res))
-                if not res["ok"]:
-                    msg = f"tailscale {mode} failed: {_clip(res['stderr'] or res['stdout'], 400)}"
-                    self._last_error["tailscale"] = msg
-                    self._restore_tailscale(prev)
-                    raise IngressError(msg, self.diagnostics("tailscale"))
+                    commands += self._ts_off(prev_port, use_sudo=use_sudo)
+                elif mode == "serve" and current.get("funnel_active"):
+                    commands += self._ts_off(https_port, use_sudo=use_sudo)
+                removed = bool(commands)
+                try:
+                    commands.append(self._ts_change(mode, "--bg", f"--https={https_port}", local, use_sudo=use_sudo))
+                    self._check_ts_rule(https_port, mode)
+                except IngressError as exc:
+                    self._rollback_ts_change(prev, https_port, current, removed, use_sudo, exc)
+                    raise
                 self._invalidate_ts_cache()
                 st = self._tailscale_status() or {}
                 dns_name = str((st.get("Self") or {}).get("DNSName") or "").rstrip(".") or prev.get("dns_name")
                 updates = {"enabled": True, "mode": mode, "https_port": https_port, "dns_name": dns_name}
             else:
-                commands += self._ts_off(prev_port)
+                if prev.get("enabled"):
+                    commands += self._ts_off(prev_port, use_sudo=use_sudo)
+                    removed = bool(commands)
                 updates = {"enabled": False, "mode": mode, "https_port": https_port, "dns_name": prev.get("dns_name")}
             marker = self._backup_marker()
             try:
@@ -418,8 +428,9 @@ class IngressManager(NgrokMixin):
             except Exception as exc:  # noqa: BLE001
                 self._restore_section("tailscale", prev, marker)
                 if enabled:
-                    self._ts_off(https_port)
-                    self._restore_tailscale(prev)
+                    self._rollback_ts_change(prev, https_port, current, removed, use_sudo, exc)
+                elif removed:
+                    self._restore_tailscale(prev, use_sudo=use_sudo)
                 raise IngressError(f"could not save tailscale configuration: {exc}") from exc
             self._last_error["tailscale"] = None
         verification: dict[str, Any] = {"state": "disabled"}
@@ -435,41 +446,87 @@ class IngressManager(NgrokMixin):
         return {"ok": True, "commands": commands, "verification": verification,
                 "tailscale": self.tailscale_status(check_health=False)}
 
-    def _assert_ts_ownership(self, port: int, *, allow_owned: bool) -> None:
+    def _assert_ts_ownership(self, port: int, *, allow_owned: bool) -> dict[str, Any]:
         from node_agent import listeners
 
         response = _run(["tailscale", "serve", "status", "--json"], timeout=8)
         if not response["ok"]:
             raise IngressError("Cannot inspect existing Tailscale listeners; refusing to change them")
         try:
-            configured = listeners(json.loads(response["stdout"] or "{}"), port)
-        except (ValueError, TypeError):
+            raw = json.loads(response["stdout"])
+            if not isinstance(raw, dict):
+                raise ValueError("missing listener data")
+            configured = listeners(raw, port)
+            current = parse_serve_status(raw, port, self.local_port)
+            foreground = any(listeners(config, port) for config in (raw.get("Foreground") or {}).values())
+        except (ValueError, TypeError, AttributeError):
             raise IngressError("Invalid Tailscale listener status; refusing to change it") from None
         expected = {"/": {"Proxy": f"http://127.0.0.1:{self.local_port}"}}
-        if configured and (not allow_owned or not all(web.get("Handlers") == expected for _, web in configured)):
+        if foreground or (configured and (not allow_owned or len(configured) != 1 or not isinstance(configured[0][1], dict)
+                                          or configured[0][1].get("Handlers") != expected)):
             raise IngressError("Tailscale port is occupied by an existing listener; choose another port. Existing routes are protected")
+        return current
 
-    def _ts_off(self, port: int) -> list[dict[str, Any]]:
-        """Remove only our Serve/Funnel handler on *port* (errors are tolerated)."""
-        out: list[dict[str, Any]] = []
-        if not shutil.which("tailscale"):
-            return out
-        current = self._serve_status(port)
-        self._assert_ts_ownership(port, allow_owned=True)
-        if current.get("funnel_active"):
-            out.append(_cmd_summary(_run(["tailscale", "funnel", f"--https={port}", "off"])))
-        if current.get("serve_active"):  # only when the handler on this port is ours
-            out.append(_cmd_summary(_run(["tailscale", "serve", f"--https={port}", "off"])))
+    def _ts_change(self, mode: str, *args: str, use_sudo: bool) -> dict[str, Any]:
+        # Only the installer can request this. Never prompt or store privileges in the gateway.
+        prefix = ["sudo", "-n", "--"] if use_sudo else []
+        result = _run([*prefix, "tailscale", mode, *args], timeout=30)
+        if not result["ok"]:
+            msg = f"tailscale {mode} failed: {_clip(result['stderr'] or result['stdout'], 400)}"
+            self._last_error["tailscale"] = msg
+            raise IngressError(msg)
+        return _cmd_summary(result)
+
+    def _check_ts_rule(self, port: int, mode: str) -> None:
+        actual = self._assert_ts_ownership(port, allow_owned=True)
+        if not actual["serve_active"] or actual["funnel_active"] != (mode == "funnel"):
+            raise IngressError(f"Tailscale did not apply the requested {mode} rule on port {port}")
+
+    def _rollback_ts_change(self, prev: dict[str, Any], port: int, before: dict[str, Any],
+                            removed: bool, use_sudo: bool, cause: Exception) -> None:
+        """A failed CLI can already have changed state. Recover ports independently."""
+        failures = []
+        restore = removed
+        try:
+            actual = self._assert_ts_ownership(port, allow_owned=True)
+            if actual["serve_active"] and (not before["serve_active"] or
+                                           actual["funnel_active"] != before["funnel_active"]):
+                self._ts_off(port, use_sudo=use_sudo)
+                restore = restore or before["serve_active"]
+            elif actual["serve_active"] and before["serve_active"]:
+                restore = False
+            elif before["serve_active"]:
+                restore = True
+        except IngressError as exc:
+            failures.append(str(exc))
+        if restore:
+            try:
+                self._restore_tailscale(prev, use_sudo=use_sudo)
+            except IngressError as exc:
+                failures.append(str(exc))
+        if failures:
+            raise IngressError(f"{cause}. Tailscale rollback incomplete: {' / '.join(failures)}") from cause
+
+    def _ts_off(self, port: int, *, use_sudo: bool = False) -> list[dict[str, Any]]:
+        """Remove just the verified Loopback listener, never clear the Serve configuration."""
+        current = self._assert_ts_ownership(port, allow_owned=True)
+        if not current.get("serve_active"):
+            return []
+        mode = "funnel" if current.get("funnel_active") else "serve"
+        result = self._ts_change(mode, f"--https={port}", "off", use_sudo=use_sudo)
         self._invalidate_ts_cache()
-        return out
+        self._assert_ts_ownership(port, allow_owned=False)
+        return [result]
 
-    def _restore_tailscale(self, prev: dict[str, Any]) -> None:
+    def _restore_tailscale(self, prev: dict[str, Any], *, use_sudo: bool = False) -> None:
         if not prev.get("enabled"):
             return
         mode = prev.get("mode") or "serve"
         port = int(prev.get("https_port") or 443)
-        _run(["tailscale", mode, "--bg", f"--https={port}", f"http://127.0.0.1:{self.local_port}"], timeout=30)
+        self._assert_ts_ownership(port, allow_owned=False)
+        self._ts_change(mode, "--bg", f"--https={port}", f"http://127.0.0.1:{self.local_port}", use_sudo=use_sudo)
         self._invalidate_ts_cache()
+        self._check_ts_rule(port, mode)
 
     def _backup_marker(self) -> tuple[tuple[str, int], ...]:
         """Snapshot of config backups, used to tell whether our save created one."""
@@ -506,52 +563,79 @@ class IngressManager(NgrokMixin):
         except (OSError, ValueError):
             return None
 
+    def _systemd_connector(self, pid: int | None) -> bool:
+        """An installed independent unit retains ownership even while stopped."""
+        if not sys.platform.startswith("linux"):
+            return False
+        if _dedicated_connector(pid):
+            return True
+        unit = "loopback-tunnel.service"
+        cfg = Path(os.environ.get("XDG_CONFIG_HOME") or self.home / ".config")
+        for root in (cfg, self.home / ".config", self.home / ".local/share", Path("/etc"), Path("/usr/lib")):
+            path = root / "systemd/user" / unit
+            if path.exists() or path.is_symlink():
+                return True
+        if not pid and Path("/run/systemd/system").is_dir():
+            from service import _run as run_service
+
+            state = run_service(["systemctl", "--user", "show", "--property=LoadState", "--value", unit], timeout=3)
+            return state.stdout.strip() in {"loaded", "masked", "bad-setting", "error", "merged"}
+        return False
+
+    def _remember_process(self, pid: int) -> None:
+        birth = process_identity(pid)
+        if not birth:
+            raise IngressError("Could not verify the new connector's process identity.")
+        _atomic_write(self.cfg_dir / "cloudflared-process.json", json.dumps({"pid": pid, "birth": birth}))
+        _atomic_write(self.pid_path, f"{pid}\n")
+
+    def _owned_cloudflared(self, pid: int) -> bool:
+        if self._proc is not None and self._proc.pid == pid and self._proc.poll() is None:
+            return True
+        try:
+            marker = json.loads((self.cfg_dir / "cloudflared-process.json").read_text())
+            birth = process_identity(pid)
+            return bool(birth and marker["pid"] == pid and marker["birth"] == birth
+                        and (not sys.platform.startswith("linux") or self._matches_cloudflared(Path(f"/proc/{pid}"))))
+        except (OSError, TypeError, KeyError, ValueError):
+            return False
+
     def cloudflared_pid(self) -> int | None:
-        """PID of the managed cloudflared if it is running, else None."""
+        """Find a live owned or matching external connector. Discovery grants no stop rights."""
         with self._lock:
             if self._proc is not None:
                 if self._proc.poll() is None:
                     return self._proc.pid
                 self._proc = None
             pid = self._read_pid()
-            if pid and _pid_alive(pid) and _pid_is_cloudflared(pid):
+            if pid and pid > 0 and self._owned_cloudflared(pid):
                 return pid
-            # Recover a legacy or manually started connector only when its saved
-            # config/token-file argument matches this instance exactly.
             if self._cfg("cloudflare").get("enabled"):
-                pid = self._matching_cloudflared_pid()
-                if pid:
-                    _atomic_write(self.pid_path, f"{pid}\n")
-                    return pid
+                return self._matching_cloudflared_pid()
             return None
+
+    def _matches_cloudflared(self, entry: Path) -> bool:
+        try:
+            if entry.stat().st_uid != os.getuid():
+                return False
+            argv = (entry / "cmdline").read_bytes().decode().rstrip("\0").split("\0")
+            if Path(argv[0]).name != "cloudflared" or "tunnel" not in argv or "run" not in argv:
+                return False
+            cfg = self._cfg("cloudflare")
+            flag = "--token-file" if cfg.get("token_file") else "--config"
+            if flag == "--config" and cfg.get("tunnel_id") and argv[argv.index("run") + 1:] != [str(cfg["tunnel_id"])]:
+                return False
+            expected = self._expand(cfg.get("token_file") or cfg.get("config_file") or self.yml_path).resolve()
+            values = [arg.split("=", 1)[1] for arg in argv if arg.startswith(flag + "=")]
+            values.extend(argv[i + 1] for i, arg in enumerate(argv) if arg == flag)
+            return len(values) == 1 and Path(values[0]).is_absolute() and Path(values[0]).resolve() == expected
+        except (OSError, ValueError, IndexError, UnicodeError):
+            return False
 
     def _matching_cloudflared_pid(self) -> int | None:
         if not sys.platform.startswith("linux"):
             return None
-        cfg = self._cfg("cloudflare")
-        flag = "--token-file" if cfg.get("token_file") else "--config"
-        path = cfg.get("token_file") or cfg.get("config_file") or self.yml_path
-        expected = self._expand(path).resolve()
-        for entry in Path('/proc').iterdir():
-            if not entry.name.isdigit():
-                continue
-            try:
-                if entry.stat().st_uid != os.getuid():
-                    continue
-                argv = (entry / 'cmdline').read_bytes().decode().rstrip('\0').split('\0')
-                if not argv or Path(argv[0]).name != 'cloudflared' or 'tunnel' not in argv or 'run' not in argv:
-                    continue
-                if cfg.get('tunnel_id') and (argv[argv.index('run') + 1:] or [None])[0] != str(cfg['tunnel_id']):
-                    continue
-                value = next((arg.split('=', 1)[1] for arg in argv if arg.startswith(flag + '=')), None)
-                if value is None and flag in argv:
-                    value = argv[argv.index(flag) + 1]
-                # Relative arguments depend on the connector's own working directory.
-                if value and Path(value).is_absolute() and Path(value).resolve() == expected:
-                    return int(entry.name)
-            except (OSError, ValueError, IndexError, UnicodeError):
-                continue
-        return None
+        return next((int(p.name) for p in Path("/proc").iterdir() if p.name.isdigit() and self._matches_cloudflared(p)), None)
 
     def _rotate_log(self) -> None:
         try:
@@ -561,7 +645,7 @@ class IngressManager(NgrokMixin):
             pass
 
     def _cloudflared_cmd(self, cfg: dict[str, Any]) -> list[str]:
-        binary = shutil.which("cloudflared")
+        binary = find_cloudflared(self.home)
         if not binary:
             raise IngressError("cloudflared is not installed")
         if cfg.get("token_file"):
@@ -577,11 +661,20 @@ class IngressManager(NgrokMixin):
 
     def start_cloudflare(self) -> dict[str, Any]:
         """Start the detached cloudflared process if it is not running."""
-        with self._lock:
+        with self._provider_guard("cloudflare"):
             pid = self.cloudflared_pid()
             if pid:
+                self._recover_config = self._cfg("cloudflare") if self._owned_cloudflared(pid) else None
                 return {"ok": True, "pid": pid, "already_running": True}
+            if self._systemd_connector(None):
+                self._recover_config = None
+                error = "Connector is supervised by loopback-tunnel.service. Inspect its configuration and start it with systemctl --user."
+                self._last_error["cloudflare"] = error
+                return {"ok": False, "supervisor": "systemd-user", "error": error}
             cfg = self._cfg("cloudflare")
+            self._recover_config = cfg if cfg.get("enabled") else None
+            self._retry_at = time.monotonic() + self._retry_delay
+            self._retry_delay = min(600, self._retry_delay * 2)
             try:
                 cmd = self._cloudflared_cmd(cfg)
             except IngressError as exc:
@@ -590,6 +683,7 @@ class IngressManager(NgrokMixin):
             self._rotate_log()
             fd = os.open(self.log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
             try:
+                self._log_start = os.fstat(fd).st_size
                 os.chmod(self.log_path, 0o600)
                 kwargs: dict[str, Any] = {}
                 if sys.platform != "win32":
@@ -602,24 +696,75 @@ class IngressManager(NgrokMixin):
             finally:
                 os.close(fd)
             self._proc = proc
-            _atomic_write(self.pid_path, f"{proc.pid}\n")
             time.sleep(0.5)
             if proc.poll() is not None:
                 err = self._log_errors(5) or [f"cloudflared exited with code {proc.returncode}"]
                 self._last_error["cloudflare"] = err[-1]
                 self._proc = None
                 return {"ok": False, "error": err[-1], "log": err}
+            try:
+                self._remember_process(proc.pid)
+            except (OSError, IngressError):
+                proc.terminate()
+                proc.wait(timeout=5)
+                self._proc = None
+                raise
             self._last_error["cloudflare"] = None
             return {"ok": True, "pid": proc.pid}
 
-    def stop_cloudflare(self, timeout: float = 8.0) -> dict[str, Any]:
-        """Stop the managed cloudflared process (SIGTERM, then SIGKILL)."""
+    def recover_cloudflare(self) -> None:
+        """Retry only a connector this gateway was asked to run, with bounded backoff."""
         with self._lock:
+            if not self._recover_config or self._recover_config != self._cfg("cloudflare"):
+                self._recover_config = None
+                return
+            if time.monotonic() < self._retry_at:
+                return
+            with self._provider_guard("cloudflare"):
+                pid = self.cloudflared_pid()
+                if pid:
+                    if not self._owned_cloudflared(pid):
+                        self._recover_config = None
+                    self._retry_delay = 30.0
+                    return
+                # start_cloudflare checks the unit and matching external processes again.
+                self.start_cloudflare()
+
+    def _signal_connector(self, pid: int, birth: str, sig: int) -> None:
+        """Pin a Linux process across the final identity check and signal."""
+        fd = None
+        try:
+            if hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"):
+                fd = os.pidfd_open(pid)
+            if process_identity(pid) != birth or not self._owned_cloudflared(pid):
+                raise IngressError("Connector identity changed before shutdown.")
+            if fd is None:
+                os.kill(pid, sig)
+            else:
+                signal.pidfd_send_signal(fd, sig)
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    def stop_cloudflare(self, timeout: float = 8.0, *, preserve_external: bool = False) -> dict[str, Any]:
+        """Stop the managed process, without killing an independent service on upgrade."""
+        with self._provider_guard("cloudflare"):
             pid = self.cloudflared_pid()
+            if self._systemd_connector(pid):
+                if preserve_external:
+                    return {"ok": True, "stopped": False, "pid": pid, "supervisor": "systemd-user"}
+                raise IngressError("Connector is supervised by loopback-tunnel.service; manage it with systemctl --user.")
             stopped = False
             if pid:
+                if not self._owned_cloudflared(pid):
+                    if preserve_external:
+                        return {"ok": True, "stopped": False, "pid": pid, "supervisor": "external"}
+                    raise IngressError("Matching connector is externally owned. Stop it through its original supervisor.")
+                birth = process_identity(pid)
+                if not birth or not self._owned_cloudflared(pid):
+                    raise IngressError("Connector identity changed before shutdown.")
                 try:
-                    os.kill(pid, signal.SIGTERM)
+                    self._signal_connector(pid, birth, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
                 deadline = time.monotonic() + timeout
@@ -627,12 +772,13 @@ class IngressManager(NgrokMixin):
                     if self._proc is not None and self._proc.pid == pid:
                         if self._proc.poll() is not None:
                             break
-                    elif not _pid_alive(pid):
+                    elif process_identity(pid) != birth:
                         break
                     time.sleep(0.2)
                 else:
                     try:
-                        os.kill(pid, signal.SIGKILL)
+                        if process_identity(pid) == birth and self._owned_cloudflared(pid):
+                            self._signal_connector(pid, birth, signal.SIGKILL)
                     except ProcessLookupError:
                         pass
                     if self._proc is not None:
@@ -642,10 +788,10 @@ class IngressManager(NgrokMixin):
                             pass
                 stopped = True
             self._proc = None
-            try:
-                self.pid_path.unlink()
-            except OSError:
-                pass
+            self._recover_config = None
+            self._retry_delay = 30.0
+            for marker in (self.pid_path, self.cfg_dir / "cloudflared-process.json"):
+                marker.unlink(missing_ok=True)
             return {"ok": True, "stopped": stopped, "pid": pid}
 
     def restart(self, name: str) -> dict[str, Any]:
@@ -658,6 +804,14 @@ class IngressManager(NgrokMixin):
         if name == "cloudflare":
             if not self._cfg("cloudflare").get("enabled"):
                 raise IngressError("Cloudflare ingress is not enabled")
+            pid = self.cloudflared_pid()
+            if self._systemd_connector(pid) and not _dedicated_connector(pid):
+                raise IngressError("Connector is supervised by loopback-tunnel.service. Verify its configuration before restarting it.")
+            if _dedicated_connector(pid):
+                result = _run(["systemctl", "--user", "restart", "loopback-tunnel.service"], timeout=30)
+                if result.get("returncode") != 0:
+                    raise IngressError("Systemd tunnel restart failed; inspect loopback-tunnel.service.")
+                return {"ok": True, "supervisor": "systemd-user", "cloudflare": self.cloudflare_status(check_health=False)}
             self.stop_cloudflare()
             res = self.start_cloudflare()
             if not res.get("ok"):
@@ -686,7 +840,7 @@ class IngressManager(NgrokMixin):
         try:
             size = self.log_path.stat().st_size
             with open(self.log_path, "rb") as f:
-                f.seek(max(0, size - 65536))
+                f.seek(max(self._log_start, size - 65536))
                 tail = f.read().decode("utf-8", errors="replace")
         except OSError:
             return False
@@ -705,7 +859,9 @@ class IngressManager(NgrokMixin):
             "enabled": bool(cfg.get("enabled")), "hostname": host, "tunnel_id_prefix": tid[:8] or None,
             "access_policy": cfg.get("access_policy") or "oauth",
             "exposure": "access-protected" if cfg.get("access_policy") == "cloudflare-access" else "public",
-            "installed": bool(shutil.which("cloudflared")), "running": bool(pid), "pid": pid,
+            "installed": bool(find_cloudflared(self.home)), "running": bool(pid), "pid": pid,
+            "supervisor": ("systemd-user" if self._systemd_connector(pid) else
+                           "external" if pid and not self._owned_cloudflared(pid) else "loopback"),
             "config_file": conf.is_file(), "token_file": token_present,
             "credentials_file": bool(tid) and (self.home / ".cloudflared" / f"{tid}.json").is_file(),
             "last_error": self._last_error.get("cloudflare"), "dns_ok": None, "public_health": None,
@@ -755,14 +911,23 @@ class IngressManager(NgrokMixin):
 
         Raises IngressError (ValueError) with ``diagnostics`` on any failure.
         """
-        prev = self._cfg("cloudflare")
-        with self._lock:
+        with self._provider_guard("cloudflare"):
+            prev = self._cfg("cloudflare")
+            pid = self.cloudflared_pid()
+            if self._systemd_connector(pid):
+                raise IngressError("This tunnel is independently supervised by loopback-tunnel.service. Edit its config and restart that service; the dashboard will not replace its routes.")
+            if pid and not self._owned_cloudflared(pid):
+                raise IngressError("Matching connector is externally owned. Its configuration was left unchanged.")
             if not enabled:
+                marker = self._backup_marker()
                 stop = self.stop_cloudflare()
                 try:
                     self.ctx.config.save({"ingress": {"cloudflare": {"enabled": False}}}, actor="dashboard")
                     self.ctx.refresh_auth_urls()
-                except ValueError as exc:
+                except (OSError, ValueError, RuntimeError) as exc:
+                    self._restore_section("cloudflare", prev, marker)
+                    if prev.get("enabled") and pid:
+                        self.start_cloudflare()
                     raise IngressError(str(exc)) from exc
                 return {"ok": True, "stopped": stop, "cloudflare": self.cloudflare_status(check_health=False)}
 
@@ -784,24 +949,38 @@ class IngressManager(NgrokMixin):
                 raise IngressError("provide tunnel_id (named tunnel) or token_file")
             if access_policy not in ACCESS_POLICIES:
                 raise IngressError("access_policy must be oauth, cloudflare-access or both")
-            if not shutil.which("cloudflared"):
+            if not find_cloudflared(self.home):
                 raise IngressError("cloudflared is not installed", self.diagnostics("cloudflare"))
             if tid and not tf and not (self.home / ".cloudflared" / f"{tid}.json").is_file():
                 raise IngressError(f"tunnel credentials ~/.cloudflared/{tid[:8]}….json not found. Run "
                                    "'cloudflared tunnel login' and 'cloudflared tunnel create', or provide token_file",
                                    self.diagnostics("cloudflare"))
-            config_file = str(self._write_cloudflared_yml(tid, host)) if tid else None
+            if tid and tf:
+                raise IngressError("Choose either a named tunnel or a token file.")
+            original_yml = self.yml_path.read_text() if tid and self.yml_path.exists() else None
+            def restore_yml() -> None:
+                if tid and original_yml is not None:
+                    _atomic_write(self.yml_path, original_yml)
+                elif tid:
+                    self.yml_path.unlink(missing_ok=True)
+
+            self.stop_cloudflare()
+            config_file = str(self.yml_path) if tid else None
             updates = {"enabled": True, "hostname": host, "tunnel_id": tid, "token_file": tf,
                        "access_policy": access_policy, "config_file": config_file}
             marker = self._backup_marker()
             try:
+                if tid:
+                    self._write_cloudflared_yml(tid, host)
                 self.ctx.config.save({"ingress": {"cloudflare": updates}}, actor="dashboard")
-            except ValueError as exc:
-                raise IngressError(str(exc)) from exc
-            self.ctx.refresh_auth_urls()
-
-            self.stop_cloudflare()
-            start = self.start_cloudflare()
+                self.ctx.refresh_auth_urls()
+                start = self.start_cloudflare()
+            except (OSError, ValueError, RuntimeError) as exc:
+                restore_yml()
+                self._restore_section("cloudflare", prev, marker)
+                if prev.get("enabled") and pid:
+                    self.start_cloudflare()
+                raise IngressError(_clip(exc)) from exc
             health: dict[str, Any] | None = None
             failure: str | None = None
             if not start.get("ok"):
@@ -824,8 +1003,9 @@ class IngressManager(NgrokMixin):
                 diags = self.diagnostics("cloudflare")
                 self._last_error["cloudflare"] = _clip(failure, 400)
                 self.stop_cloudflare()
+                restore_yml()
                 self._restore_section("cloudflare", prev, marker)
-                if prev.get("enabled"):
+                if prev.get("enabled") and pid:
                     self.start_cloudflare()
                 raise IngressError(f"Cloudflare tunnel failed, previous configuration restored: {_clip(failure, 400)}",
                                    diags)
@@ -932,7 +1112,7 @@ class IngressManager(NgrokMixin):
     def _cloudflare_diagnostics(self) -> list[dict[str, Any]]:
         cfg = self._cfg("cloudflare")
         checks: list[dict[str, Any]] = []
-        installed = bool(shutil.which("cloudflared"))
+        installed = bool(find_cloudflared(self.home))
         ver = _run(["cloudflared", "--version"], timeout=5) if installed else {}
         checks.append({"name": "cloudflared installed", "ok": installed,
                        "detail": _clip(ver.get("stdout") or ver.get("stderr") or "", 120) if installed else "not found in PATH",

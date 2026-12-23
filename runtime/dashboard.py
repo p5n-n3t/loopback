@@ -31,7 +31,7 @@ from starlette.routing import Match, Route
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
-CSP = ("default-src 'self'; img-src 'self' data: https://lightsprint-image-uploads.s3.us-east-1.amazonaws.com; style-src 'self'; script-src 'self'; "
+CSP = ("default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; "
        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'")
 
 SHELL_HEADERS = {
@@ -131,7 +131,7 @@ def _etag_matches(header: str | None, etag: str) -> bool:
 
 
 # --------------------------------------------------------------------------- HTML
-def render_dashboard(host: str) -> str:
+def render_dashboard(host: str, provider: str = "Dashboard") -> str:
     """Return the dashboard shell HTML for *host* (escaped).
 
     The shell is ``static/index.html`` with ``{{HOST}}`` substituted. It holds
@@ -142,7 +142,7 @@ def render_dashboard(host: str) -> str:
         template = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
     except OSError:
         template = _FALLBACK_SHELL
-    return template.replace("{{HOST}}", safe_host)
+    return template.replace("{{PROVIDER}}", html.escape(provider, quote=True)).replace("{{HOST}}", safe_host)
 
 
 def render_login(host: str, error: str = "") -> str:
@@ -189,11 +189,7 @@ def routes(ctx: Any) -> list[Route]:
             session = None
         if not session:
             return RedirectResponse(LOGIN_PATH, status_code=303, headers={"Cache-Control": "no-store"})
-        try:
-            host = ctx.config.primary_host()
-        except Exception:
-            host = getattr(ctx.identity, "hostname", "") or ""
-        body = render_dashboard(host)
+        body = render_dashboard(**ctx.config.dashboard_endpoint(request.headers.get("host", "")))
         if request.method == "HEAD":
             return Response(status_code=200, media_type="text/html", headers=SHELL_HEADERS)
         return HTMLResponse(body, headers=SHELL_HEADERS)

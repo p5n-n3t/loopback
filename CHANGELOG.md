@@ -1,5 +1,13 @@
 # Changelog
 
+## 4.1.0 — 2026-12-22
+
+- Group machine endpoints using identity evidence and show directional traffic from measured local counters.
+- Rank authorized routes against current policy and identity, and retain redacted execution diagnostics.
+- Show the configured ingress provider and hostname before and after sign-in, and refine the dashboard controls and responsive layout.
+- Improve optional dependency provisioning, tunnel ownership checks, service recovery and rollback.
+- Allow cold gateway startup during installation and lifecycle checks on slower ARM hosts.
+
 ## 4.0.1 — 2026-11-06
 
 - Discover hosts and explicitly exposed MCP endpoints across the fleet, with Cloudflare inventory and opt-in ngrok discovery.

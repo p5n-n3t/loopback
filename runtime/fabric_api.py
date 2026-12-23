@@ -119,7 +119,12 @@ def routes(ctx: Any) -> list[Route]:
             return {}
 
     def public_node(node: dict[str, Any], state: dict[str, Any], meta_all: dict[str, Any]) -> dict[str, Any]:
+        from machine_identity import route_binding
+
         name = str(node.get("name"))
+        probe = state.get(f"gateway->node:{name}")
+        if probe and probe.get("route_binding") != route_binding("node", node):
+            probe = None
         meta = meta_all.get(name) if isinstance(meta_all.get(name), dict) else {}
         has_token = False
         try:
@@ -130,7 +135,7 @@ def routes(ctx: Any) -> list[Route]:
             "name": name, "url": safe_url(node.get("url") or ""), "enabled": bool(node.get("enabled", True)),
             "description": node.get("description") or "", "display_name": meta.get("display_name"),
             "kind": meta.get("kind") or "unknown", "group": meta.get("group"), "has_token": has_token,
-            "last_probe": state.get(f"gateway->node:{name}"),
+            "last_probe": probe,
         }
 
     # ------------------------------------------------------------------ nodes
@@ -266,11 +271,10 @@ def routes(ctx: Any) -> list[Route]:
     @_handler
     async def topology_get(request: Request) -> JSONResponse:
         topo = _require(getattr(ctx, "topology", None), "topology")
-        discovery = getattr(ctx, "discovery", None)
-        if discovery is not None and discovery.cached().get("generated_at") is None:
-            await asyncio.to_thread(discovery.refresh)
-        if getattr(ctx, "workers", None):
-            await asyncio.to_thread(ctx.workers.snapshot)
+        scanner = getattr(ctx, "scanner", None)
+        if scanner is not None:
+            await asyncio.to_thread(scanner.list_if_stale)
+        await asyncio.to_thread(topo.traffic.sample)
         return JSONResponse(await asyncio.to_thread(topo.build))
 
     @_handler
@@ -279,8 +283,32 @@ def routes(ctx: Any) -> list[Route]:
         discovery = getattr(ctx, "discovery", None)
         if discovery is not None:
             await asyncio.to_thread(discovery.refresh)
+        scanner = getattr(ctx, "scanner", None)
+        if scanner is not None:
+            await asyncio.to_thread(scanner.list_hosts)
         result = await topo.refresh()
         _audit(ctx, "topology.refresh", None, detail={"duration_ms": getattr(topo, "last_refresh_ms", None)})
+        return JSONResponse(result)
+
+    @_handler
+    async def route_recommend(request: Request) -> JSONResponse:
+        from route_selection import recommend_routes
+
+        body = await _body(request)
+        machine = _opt_str(body, "machine_id", 200)
+        command = _opt_str(body, "command", 20000)
+        if not machine or not command:
+            raise _HTTPError(400, "machine_id and command are required")
+        from policy import PolicyError
+
+        try:
+            result = await asyncio.to_thread(recommend_routes, ctx, machine, command,
+                                              _opt_str(body, "cwd", 4096), _opt_str(body, "route_id", 200))
+        except PolicyError as exc:
+            raise _HTTPError(403, str(exc)) from exc
+        _audit(ctx, "topology.recommend", machine, detail={"eligible": sum(r["eligible"] for r in result["routes"]),
+                                                          "selected": (result["selected"] or {}).get("id"),
+                                                          "reason": result["reason"]})
         return JSONResponse(result)
 
     @_handler
@@ -418,6 +446,7 @@ def routes(ctx: Any) -> list[Route]:
         Route("/api/admin/ssh/{name}/probe", ssh_probe, methods=["POST"]),
         Route("/api/admin/topology", topology_get, methods=["GET"]),
         Route("/api/admin/topology/refresh", topology_refresh, methods=["POST"]),
+        Route("/api/admin/topology/recommend", route_recommend, methods=["POST"]),
         Route("/api/admin/topology/nodes/{id}", topology_rename, methods=["PUT"]),
         Route("/api/admin/ingress", ingress_get, methods=["GET"]),
         Route("/api/admin/ingress/ngrok", ingress_ngrok, methods=["PUT"]),

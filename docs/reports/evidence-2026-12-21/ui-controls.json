@@ -1,0 +1,1991 @@
+{
+  "views": [
+    {
+      "route": "overview",
+      "verdict": "PASS"
+    },
+    {
+      "route": "topology",
+      "verdict": "PASS"
+    },
+    {
+      "route": "local",
+      "verdict": "PASS"
+    },
+    {
+      "route": "services",
+      "verdict": "PASS"
+    },
+    {
+      "route": "fleet",
+      "verdict": "PASS"
+    },
+    {
+      "route": "filesystem",
+      "verdict": "PASS"
+    },
+    {
+      "route": "shell",
+      "verdict": "PASS"
+    },
+    {
+      "route": "tools",
+      "verdict": "PASS"
+    },
+    {
+      "route": "auth",
+      "verdict": "PASS"
+    },
+    {
+      "route": "cloudflare",
+      "verdict": "PASS"
+    },
+    {
+      "route": "tailscale",
+      "verdict": "PASS"
+    },
+    {
+      "route": "ssh",
+      "verdict": "PASS"
+    },
+    {
+      "route": "jobs",
+      "verdict": "PASS"
+    },
+    {
+      "route": "traces",
+      "verdict": "PASS"
+    },
+    {
+      "route": "logs",
+      "verdict": "PASS"
+    },
+    {
+      "route": "security",
+      "verdict": "PASS"
+    },
+    {
+      "route": "backup",
+      "verdict": "PASS"
+    },
+    {
+      "route": "updates",
+      "verdict": "PASS"
+    },
+    {
+      "route": "settings",
+      "verdict": "PASS"
+    },
+    {
+      "route": "welcome",
+      "verdict": "PASS"
+    }
+  ],
+  "controls": [
+    {
+      "route": "overview",
+      "index": 0,
+      "action": "a",
+      "key": "#/services?new=1",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked, inspected destination and returned"
+    },
+    {
+      "route": "overview",
+      "index": 1,
+      "action": "a",
+      "key": "#/fleet",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked, inspected destination and returned"
+    },
+    {
+      "route": "overview",
+      "index": 2,
+      "action": "a",
+      "key": "#/services?target=local",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked, inspected destination and returned"
+    },
+    {
+      "route": "overview",
+      "index": 3,
+      "action": "a",
+      "key": "#/services",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked, inspected destination and returned"
+    },
+    {
+      "route": "overview",
+      "index": 4,
+      "action": "a",
+      "key": "#/topology",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked, inspected destination and returned"
+    },
+    {
+      "route": "overview",
+      "index": 5,
+      "action": "a",
+      "key": "#/shell",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked, inspected destination and returned"
+    },
+    {
+      "route": "overview",
+      "index": 6,
+      "action": "a",
+      "key": "#/logs",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked, inspected destination and returned"
+    },
+    {
+      "route": "topology",
+      "index": 0,
+      "action": "topo-refresh",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "topology",
+      "index": 1,
+      "action": "topo-filter",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "topology",
+      "index": 2,
+      "action": "topo-fit",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "topology",
+      "index": 3,
+      "action": "topo-zoom",
+      "key": "0.8",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "topology",
+      "index": 4,
+      "action": "topo-zoom",
+      "key": "1.25",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "topology",
+      "index": 5,
+      "action": "topo-legend",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "local",
+      "index": 0,
+      "action": "a",
+      "key": "#/filesystem",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked, inspected destination and returned"
+    },
+    {
+      "route": "local",
+      "index": 1,
+      "action": "a",
+      "key": "#/shell",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked, inspected destination and returned"
+    },
+    {
+      "route": "local",
+      "index": 2,
+      "action": "selftest",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "local",
+      "index": 3,
+      "action": "shellcwd",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 0,
+      "action": "a",
+      "key": "#/fleet",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked, inspected destination and returned"
+    },
+    {
+      "route": "services",
+      "index": 1,
+      "action": "discovery-refresh",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 2,
+      "action": "scan-list",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 3,
+      "action": "scan-filter",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 4,
+      "action": "scan-state",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 5,
+      "action": "scan-probe",
+      "key": "",
+      "disabled": true,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 6,
+      "action": "scan-plan",
+      "key": "",
+      "disabled": true,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 7,
+      "action": "scan-link",
+      "key": "",
+      "disabled": true,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 8,
+      "action": "scan-select-all",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 9,
+      "action": "scan-sort",
+      "key": "name",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 10,
+      "action": "scan-sort",
+      "key": "source",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 11,
+      "action": "scan-sort",
+      "key": "state",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 12,
+      "action": "scan-sort",
+      "key": "seen",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 13,
+      "action": "scan-select",
+      "key": "h_a203636893eb6afb",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 14,
+      "action": "scan-toggle",
+      "key": "h_a203636893eb6afb",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 15,
+      "action": "scan-select",
+      "key": "h_c0237535cf2ffc31",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 16,
+      "action": "scan-toggle",
+      "key": "h_c0237535cf2ffc31",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 17,
+      "action": "scan-select",
+      "key": "h_27ed26fdb001c91f",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 18,
+      "action": "scan-toggle",
+      "key": "h_27ed26fdb001c91f",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 19,
+      "action": "scan-select",
+      "key": "local",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 20,
+      "action": "scan-toggle",
+      "key": "local",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 21,
+      "action": "scan-manual",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 22,
+      "action": "copy-text",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 23,
+      "action": "binding",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 24,
+      "action": "binding-transport",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 25,
+      "action": "binding-exposure",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "services",
+      "index": 26,
+      "action": "a",
+      "key": "#/topology",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked, inspected destination and returned"
+    },
+    {
+      "route": "fleet",
+      "index": 0,
+      "action": "a",
+      "key": "#/topology",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked, inspected destination and returned"
+    },
+    {
+      "route": "fleet",
+      "index": 1,
+      "action": "a",
+      "key": "#/services?target=local",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked, inspected destination and returned"
+    },
+    {
+      "route": "fleet",
+      "index": 2,
+      "action": "node",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "fleet",
+      "index": 3,
+      "action": "a",
+      "key": "#/ssh",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked, inspected destination and returned"
+    },
+    {
+      "route": "filesystem",
+      "index": 0,
+      "action": "fs-target",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "filesystem",
+      "index": 1,
+      "action": "fs-mode",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "filesystem",
+      "index": 2,
+      "action": "fs-revoke",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "filesystem",
+      "index": 3,
+      "action": "fs-add",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "filesystem",
+      "index": 4,
+      "action": "fs-validate",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "filesystem",
+      "index": 5,
+      "action": "refresh",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "filesystem",
+      "index": 6,
+      "action": "fs-save",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "shell",
+      "index": 0,
+      "action": "set-profile",
+      "key": "locked",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "shell",
+      "index": 1,
+      "action": "set-profile",
+      "key": "read-only",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "shell",
+      "index": 2,
+      "action": "set-profile",
+      "key": "development",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "shell",
+      "index": 3,
+      "action": "set-profile",
+      "key": "admin",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "shell",
+      "index": 4,
+      "action": "set-profile",
+      "key": "custom",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "shell",
+      "index": 5,
+      "action": "policy-flag",
+      "key": "allow_process_control",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "shell",
+      "index": 6,
+      "action": "policy-flag",
+      "key": "allow_fleet",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "shell",
+      "index": 7,
+      "action": "policy-flag",
+      "key": "allow_browser",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "shell",
+      "index": 8,
+      "action": "policy-flag",
+      "key": "allow_desktop",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "shell",
+      "index": 9,
+      "action": "sandbox-enforcement",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "shell",
+      "index": 10,
+      "action": "ack",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "shell",
+      "index": 11,
+      "action": "appr-reload",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "shell",
+      "index": 12,
+      "action": "appr-filter",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 0,
+      "action": "tool-filter",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 1,
+      "action": "tools-bulk",
+      "key": "1",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 2,
+      "action": "tools-bulk",
+      "key": "0",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 3,
+      "action": "tools-group",
+      "key": "browser/1",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 4,
+      "action": "tools-group",
+      "key": "browser/0",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 5,
+      "action": "tool-toggle",
+      "key": "browser_click",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 6,
+      "action": "tool-toggle",
+      "key": "browser_close",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 7,
+      "action": "tool-toggle",
+      "key": "browser_fill",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 8,
+      "action": "tool-toggle",
+      "key": "browser_get_url",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 9,
+      "action": "tool-toggle",
+      "key": "browser_open",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 10,
+      "action": "tool-toggle",
+      "key": "browser_snapshot",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 11,
+      "action": "tool-toggle",
+      "key": "browser_status",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 12,
+      "action": "tools-group",
+      "key": "desktop/1",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 13,
+      "action": "tools-group",
+      "key": "desktop/0",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 14,
+      "action": "tool-toggle",
+      "key": "desktop_activate_window",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 15,
+      "action": "tool-toggle",
+      "key": "desktop_click",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 16,
+      "action": "tool-toggle",
+      "key": "desktop_key",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 17,
+      "action": "tool-toggle",
+      "key": "desktop_screenshot",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 18,
+      "action": "tool-toggle",
+      "key": "desktop_status",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 19,
+      "action": "tool-toggle",
+      "key": "desktop_type",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 20,
+      "action": "tool-toggle",
+      "key": "desktop_windows",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 21,
+      "action": "tools-group",
+      "key": "documents/1",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 22,
+      "action": "tools-group",
+      "key": "documents/0",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 23,
+      "action": "tool-toggle",
+      "key": "docx_replace_text",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 24,
+      "action": "tool-toggle",
+      "key": "docx_text",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 25,
+      "action": "tool-toggle",
+      "key": "pdf_extract_pages",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 26,
+      "action": "tool-toggle",
+      "key": "pdf_merge",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 27,
+      "action": "tool-toggle",
+      "key": "pdf_text",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 28,
+      "action": "tool-toggle",
+      "key": "xlsx_read_range",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 29,
+      "action": "tool-toggle",
+      "key": "xlsx_write_range",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 30,
+      "action": "tools-group",
+      "key": "execution/1",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 31,
+      "action": "tools-group",
+      "key": "execution/0",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 32,
+      "action": "tool-toggle",
+      "key": "execute",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 33,
+      "action": "tool-toggle",
+      "key": "job_list",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 34,
+      "action": "tool-toggle",
+      "key": "job_output",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 35,
+      "action": "tool-toggle",
+      "key": "job_start",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 36,
+      "action": "tool-toggle",
+      "key": "job_stop",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 37,
+      "action": "tool-toggle",
+      "key": "process_kill",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 38,
+      "action": "tool-toggle",
+      "key": "process_list",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 39,
+      "action": "tool-toggle",
+      "key": "terminal_close",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 40,
+      "action": "tool-toggle",
+      "key": "terminal_read",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 41,
+      "action": "tool-toggle",
+      "key": "terminal_resize",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 42,
+      "action": "tool-toggle",
+      "key": "terminal_start",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 43,
+      "action": "tool-toggle",
+      "key": "terminal_write",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 44,
+      "action": "tools-group",
+      "key": "files/1",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 45,
+      "action": "tools-group",
+      "key": "files/0",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 46,
+      "action": "tool-toggle",
+      "key": "git_info",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 47,
+      "action": "tool-toggle",
+      "key": "list_dir",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 48,
+      "action": "tool-toggle",
+      "key": "patch_file",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 49,
+      "action": "tool-toggle",
+      "key": "read_file",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 50,
+      "action": "tool-toggle",
+      "key": "search_text",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 51,
+      "action": "tool-toggle",
+      "key": "tail_file",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 52,
+      "action": "tool-toggle",
+      "key": "write_file",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 53,
+      "action": "tools-group",
+      "key": "fleet/1",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 54,
+      "action": "tools-group",
+      "key": "fleet/0",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 55,
+      "action": "tool-toggle",
+      "key": "node_call",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 56,
+      "action": "tool-toggle",
+      "key": "node_diagnostics",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 57,
+      "action": "tool-toggle",
+      "key": "node_execute",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 58,
+      "action": "tool-toggle",
+      "key": "node_list",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 59,
+      "action": "tool-toggle",
+      "key": "node_read_file",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 60,
+      "action": "tool-toggle",
+      "key": "route_recommend",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 61,
+      "action": "tool-toggle",
+      "key": "ssh_execute",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 62,
+      "action": "tool-toggle",
+      "key": "ssh_target_list",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 63,
+      "action": "tools-group",
+      "key": "system/1",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 64,
+      "action": "tools-group",
+      "key": "system/0",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 65,
+      "action": "tool-toggle",
+      "key": "connections",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 66,
+      "action": "tool-toggle",
+      "key": "diagnostics",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 67,
+      "action": "tool-toggle",
+      "key": "machine_info",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 68,
+      "action": "tool-toggle",
+      "key": "permissions",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tools",
+      "index": 69,
+      "action": "tool-toggle",
+      "key": "policy_status",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "auth",
+      "index": 0,
+      "action": "create-token",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "auth",
+      "index": 1,
+      "action": "revoke-sessions",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "auth",
+      "index": 2,
+      "action": "dashboard-account",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "auth",
+      "index": 3,
+      "action": "connector-key",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "auth",
+      "index": 4,
+      "action": "password",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "auth",
+      "index": 5,
+      "action": "legacy",
+      "key": "1",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "auth",
+      "index": 6,
+      "action": "rotate",
+      "key": "machine-token",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "auth",
+      "index": 7,
+      "action": "rotate",
+      "key": "signing-key",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "cloudflare",
+      "index": 0,
+      "action": "ing-restart",
+      "key": "cloudflare",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "cloudflare",
+      "index": 1,
+      "action": "cloudflare",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "cloudflare",
+      "index": 2,
+      "action": "ing-diag",
+      "key": "cloudflare",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "cloudflare",
+      "index": 3,
+      "action": "ngrok",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tailscale",
+      "index": 0,
+      "action": "ing-restart",
+      "key": "tailscale",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tailscale",
+      "index": 1,
+      "action": "tailscale",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "tailscale",
+      "index": 2,
+      "action": "ing-diag",
+      "key": "tailscale",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "ssh",
+      "index": 0,
+      "action": "ssh",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "jobs",
+      "index": 0,
+      "action": "refresh",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "jobs",
+      "index": 1,
+      "action": "stop-job",
+      "key": "cee7da7a0623",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "jobs",
+      "index": 2,
+      "action": "close-term",
+      "key": "80c0600543ef",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "traces",
+      "index": 0,
+      "action": "traces-refresh",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "traces",
+      "index": 1,
+      "action": "trace-status",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "traces",
+      "index": 2,
+      "action": "trace-search",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "traces",
+      "index": 3,
+      "action": "trace-since",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "traces",
+      "index": 4,
+      "action": "trace-until",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "traces",
+      "index": 5,
+      "action": "a",
+      "key": "/api/admin/traces/c7f7a0e4d5644d0c8b227425ab864321/export?format=json",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "traces",
+      "index": 6,
+      "action": "a",
+      "key": "/api/admin/traces/c7f7a0e4d5644d0c8b227425ab864321/export?format=markdown",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "traces",
+      "index": 7,
+      "action": "a",
+      "key": "/api/admin/traces/985290f90f2e44c8b15434d0a03de763/export?format=json",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "traces",
+      "index": 8,
+      "action": "a",
+      "key": "/api/admin/traces/985290f90f2e44c8b15434d0a03de763/export?format=markdown",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "logs",
+      "index": 0,
+      "action": "a",
+      "key": "#/traces",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked, inspected destination and returned"
+    },
+    {
+      "route": "logs",
+      "index": 1,
+      "action": "bundle",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "logs",
+      "index": 2,
+      "action": "refresh",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "logs",
+      "index": 3,
+      "action": "log-file",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "logs",
+      "index": 4,
+      "action": "log-lines",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "logs",
+      "index": 5,
+      "action": "log-auto",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "logs",
+      "index": 6,
+      "action": "log-load",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "security",
+      "index": 0,
+      "action": "security",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "security",
+      "index": 1,
+      "action": "regex",
+      "key": "deny_command_patterns",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "security",
+      "index": 2,
+      "action": "regex",
+      "key": "require_approval_patterns",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "security",
+      "index": 3,
+      "action": "refresh",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "security",
+      "index": 4,
+      "action": "a",
+      "key": "#/auth",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked, inspected destination and returned"
+    },
+    {
+      "route": "security",
+      "index": 5,
+      "action": "rollback",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "security",
+      "index": 6,
+      "action": "a",
+      "key": "#/topology",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked, inspected destination and returned"
+    },
+    {
+      "route": "backup",
+      "index": 0,
+      "action": "backup-create",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "backup",
+      "index": 1,
+      "action": "rollback",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "updates",
+      "index": 0,
+      "action": "update-check",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "updates",
+      "index": 1,
+      "action": "updates",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "settings",
+      "index": 0,
+      "action": "settings",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "settings",
+      "index": 1,
+      "action": "refresh",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "settings",
+      "index": 2,
+      "action": "theme",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    },
+    {
+      "route": "welcome",
+      "index": 0,
+      "action": "wiz-identity",
+      "key": "",
+      "disabled": false,
+      "verdict": "PASS",
+      "reason": "clicked and verified"
+    }
+  ],
+  "checks": [
+    {
+      "route": "shared",
+      "case": "skip link, theme, provider and brand",
+      "verdict": "PASS"
+    },
+    {
+      "route": "overview",
+      "case": "390px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "topology",
+      "case": "390px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "local",
+      "case": "390px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "services",
+      "case": "390px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "fleet",
+      "case": "390px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "filesystem",
+      "case": "390px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "shell",
+      "case": "390px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "tools",
+      "case": "390px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "auth",
+      "case": "390px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "cloudflare",
+      "case": "390px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "tailscale",
+      "case": "390px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "ssh",
+      "case": "390px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "jobs",
+      "case": "390px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "traces",
+      "case": "390px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "logs",
+      "case": "390px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "security",
+      "case": "390px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "backup",
+      "case": "390px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "updates",
+      "case": "390px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "settings",
+      "case": "390px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "welcome",
+      "case": "390px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "overview",
+      "case": "768px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "topology",
+      "case": "768px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "local",
+      "case": "768px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "services",
+      "case": "768px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "fleet",
+      "case": "768px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "filesystem",
+      "case": "768px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "shell",
+      "case": "768px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "tools",
+      "case": "768px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "auth",
+      "case": "768px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "cloudflare",
+      "case": "768px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "tailscale",
+      "case": "768px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "ssh",
+      "case": "768px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "jobs",
+      "case": "768px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "traces",
+      "case": "768px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "logs",
+      "case": "768px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "security",
+      "case": "768px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "backup",
+      "case": "768px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "updates",
+      "case": "768px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "settings",
+      "case": "768px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "welcome",
+      "case": "768px document overflow",
+      "verdict": "PASS"
+    },
+    {
+      "route": "shared",
+      "case": "logout destroys session",
+      "verdict": "PASS"
+    }
+  ],
+  "console_error_count": 0
+}

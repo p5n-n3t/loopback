@@ -27,6 +27,48 @@ class WorkerTests(unittest.TestCase):
         self.ctx = SimpleNamespace(cfg_dir=self.root, ssh=SimpleNamespace(get=lambda name: {'name': name}))
         self.manager = WorkerManager(self.ctx)
 
+    def test_binding_snapshot_is_current_after_save(self):
+        """Regression: service-save returned 201 yet immediate GET returned stale cached bindings.
+
+        Verifies that snapshot() reads actual bindings after save/delete, not stale cache.
+        """
+        def mock_sample(target):
+            return {'target': target, 'status': 'ok', 'pid': 12345, 'memory_mb': 50}
+
+        with patch.object(self.manager, '_sample', side_effect=mock_sample), \
+             patch.object(self.manager, 'targets', return_value=[]):
+
+            # Prepopulate snapshot cache with initial empty state
+            snapshot1 = self.manager.snapshot()
+            self.assertEqual(len(snapshot1['bindings']), 0)
+
+            # Save a new binding - should invalidate cache
+            b1 = binding(name='regression-test-service', port=3031)
+            self.manager.save(b1)
+
+            # Verify immediate snapshot reflects the saved binding (not stale cache)
+            snapshot2 = self.manager.snapshot()
+            self.assertEqual(len(snapshot2['bindings']), 1)
+            self.assertEqual(snapshot2['bindings'][0]['name'], 'regression-test-service')
+            self.assertEqual(snapshot2['bindings'][0]['port'], 3031)
+
+            # Edit the binding (change port) - should invalidate cache
+            b1_edited = binding(name='regression-test-service', port=3032)
+            self.manager.save(b1_edited)
+
+            # Verify immediate snapshot reflects the port edit
+            snapshot3 = self.manager.snapshot()
+            self.assertEqual(len(snapshot3['bindings']), 1)
+            self.assertEqual(snapshot3['bindings'][0]['port'], 3032)
+
+            # Delete the binding via action - invalidates cache
+            result = self.manager.action('regression-test-service', 'delete')
+            self.assertEqual(result.get('ok'), True)
+
+            # Verify immediate snapshot reflects the deletion (not stale cache)
+            snapshot4 = self.manager.snapshot()
+            self.assertEqual(len(snapshot4['bindings']), 0)
+
     def test_many_bindings_and_port_conflicts(self):
         for n in range(40):
             self.manager.save(binding(name=f'service-{n}', port=4000 + n))

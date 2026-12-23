@@ -430,6 +430,48 @@ def http(url: str, *, method: str = "GET", body: bytes | None = None, headers: d
         return 0, {}, str(exc).encode()
 
 
+def public_oauth_checks(host: str) -> list[dict[str, Any]]:
+    """Check public OAuth routing without credentials or following redirects."""
+    base = f"https://{host}"
+    resource = {"resource": base + "/mcp", "authorization_servers": [base]}
+    auth = {"issuer": base, "authorization_endpoint": base + "/oauth/authorize",
+            "token_endpoint": base + "/oauth/token", "revocation_endpoint": base + "/oauth/revoke"}
+    checks = []
+    for route, expected in (
+        ("/mcp", None),
+        ("/.well-known/oauth-protected-resource", resource),
+        ("/.well-known/oauth-protected-resource/mcp", resource),
+        ("/.well-known/oauth-authorization-server", auth),
+        ("/.well-known/openid-configuration", auth),
+    ):
+        status, headers, body = http(base + route, timeout=5, follow=False)
+        if expected is None:
+            challenge = next((v for k, v in headers.items() if k.lower() == "www-authenticate"), "")
+            ok = status == 401 and f'{base}/.well-known/oauth-protected-resource/mcp' in challenge
+            detail = f"HTTP {status}; public OAuth challenge " + ("valid" if ok else "missing or invalid")
+        else:
+            try:
+                data = json.loads(body)
+            except (ValueError, UnicodeError):
+                data = None
+            mismatches = [key for key, value in expected.items()
+                          if not isinstance(data, dict) or data.get(key) != value]
+            ok = status == 200 and not mismatches
+            detail = f"HTTP {status}" + (f"; invalid metadata: {', '.join(mismatches)}" if mismatches else "")
+        checks.append({"route": route, "ok": ok, "detail": detail})
+    return checks
+
+
+def report_public_oauth(report: Report, host: str) -> bool:
+    checks = public_oauth_checks(host)
+    failed = [f"{item['route']}: {item['detail']}" for item in checks if not item["ok"]]
+    report.step(f"public OAuth discovery https://{host}", not failed,
+                "; ".join(failed) or "MCP challenge and discovery verified (client authentication not tested)",
+                level="warning", fix="Check tunnel routes, public hostname/issuer and upstream Access policy; "
+                "then reconnect the MCP client if needed")
+    return not failed
+
+
 def healthz(port: int, timeout: float = 3) -> dict[str, Any] | None:
     status, _, body = http(f"http://127.0.0.1:{port}/healthz", timeout=timeout)
     if status != 200:
@@ -448,6 +490,18 @@ def wait_health(port: int, timeout: float = 30) -> dict[str, Any] | None:
             return data
         time.sleep(0.3)
     return None
+
+
+def gateway_startup_timeout(configured: int | None = None) -> int:
+    """Allow a cold gateway and its dependencies to start on slower hosts."""
+    return max(180, (15 if configured is None else configured) * 2)
+
+
+def gateway_timeout_for(cfg: Path) -> int:
+    """Use the installed startup setting for lifecycle operations."""
+    data = read_json(cfg / "config.json", {})
+    configured = data.get("startup_timeout") if isinstance(data, dict) else None
+    return gateway_startup_timeout(configured if isinstance(configured, int) else None)
 
 
 def _parse_mcp_body(body: bytes) -> dict[str, Any] | None:
@@ -621,23 +675,43 @@ def copy_runtime(src_dir: Path, dest_dir: Path) -> list[str]:
 def deploy_staged(staging: Path, cfg: Path) -> None:
     """Swap staged runtime into ``cfg``: existing items go to a scratch dir, then are deleted."""
     scratch = staging.with_name(staging.name + ".old")
-    move_runtime(cfg, scratch)  # only runtime files, never state
+    previous = {item.name for item in runtime_items(cfg)}
     try:
+        move_runtime(cfg, scratch)  # only runtime files, never state
         move_runtime(staging, cfg)
-    except OSError:
-        move_runtime(scratch, cfg)
+    except BaseException:
+        for item in runtime_items(cfg):
+            if item.name not in previous:
+                shutil.rmtree(item) if item.is_dir() else item.unlink()
+        if scratch.is_dir():
+            move_runtime(scratch, cfg)
         raise
     shutil.rmtree(scratch, ignore_errors=True)
     shutil.rmtree(staging, ignore_errors=True)
 
 
 def snapshot_runtime(cfg: Path, svc: Any, label: str) -> Path:
-    """Move the current runtime to ``backups/runtime-<label>`` plus config/unit/CLI snapshots."""
+    """Finish the backup before disturbing a working install or advertising a rollback target."""
     dest = cfg / "backups" / f"runtime-{label}"
-    move_runtime(cfg, dest)
+    if dest.exists() or dest.is_symlink():
+        dest = dest.with_name(dest.name + f"-{time.time_ns()}")
+    staging = dest.with_name(f".staging-{time.time_ns()}")
+    staging.mkdir(parents=True, mode=0o700)
+    try:
+        copy_runtime(cfg, staging)
+        _snapshot_settings(cfg, svc, staging)
+        fix_permissions(staging)
+        os.replace(staging, dest)
+    except BaseException:
+        shutil.rmtree(staging, ignore_errors=True)
+        raise
+    return dest
+
+
+def _snapshot_settings(cfg: Path, svc: Any, dest: Path) -> None:
     snap = dest / "_config"
     snap.mkdir(parents=True, exist_ok=True, mode=0o700)
-    for name in ("config.json", "config.env", "policy.json", "public_host"):
+    for name in ("config.json", "config.env", "policy.json", "public_host", "python-override"):
         if (cfg / name).is_file():
             shutil.copy2(cfg / name, snap / name)
     try:
@@ -651,8 +725,6 @@ def snapshot_runtime(cfg: Path, svc: Any, label: str) -> Path:
     if wrapper.is_file():
         (dest / "_bin").mkdir(exist_ok=True)
         shutil.copy2(wrapper, dest / "_bin" / wrapper.name)
-    fix_permissions(dest)
-    return dest
 
 
 def cli_wrapper_path() -> Path:
@@ -695,7 +767,7 @@ def fix_permissions(root: Path) -> int:
         return 0
     changed = 0
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if not (Path(dirpath) == root and d == "venv")]
+        dirnames[:] = [d for d in dirnames if d != "venv" and not d.startswith("venv.old-")]
         try:
             if os.stat(dirpath).st_mode & 0o777 != 0o700:
                 os.chmod(dirpath, 0o700)
@@ -919,7 +991,7 @@ def builtin_doctor(cfg: Path, deep: bool = False, ctx: Any = None) -> list[dict[
             res = verify_mcp(ctx.auth, port)
             add("MCP initialize", res.get("ok", False), res.get("detail") or str(res.get("server") or ""),
                 fix="loopback logs")
-            for host in ctx.config.public_hosts():
+            for host in ctx.config.public_authorities():
                 status, _, _ = http(f"https://{host}/healthz", timeout=10)
                 add(f"public health {host}", status == 200, f"HTTP {status}", level="warning",
                     fix="check ingress in the dashboard")
@@ -979,9 +1051,14 @@ def refuse_root(allow_root: bool) -> None:
         raise SystemExit(2)
 
 
-def ask_install_questions(args: argparse.Namespace) -> None:
-    """Interactive mode asks at most: ingress, hostname (cloudflare), funnel confirmation."""
+def ask_install_questions(args: argparse.Namespace, found: dict[str, Any] | None = None) -> None:
+    """Gather operator choices before making changes to the gateway."""
+    found = found or {}
     interactive = not args.non_interactive and sys.stdin.isatty()
+    if interactive:
+        say("Fresh installs use the restricted profile. Existing policy and sandbox choices are preserved.")
+        say("OS sandboxing and normal sudo authorization are separate. Loopback never installs a sudoers rule.")
+        say("The gateway listens on loopback. Public ingress still requires authentication.")
     if not args.ingress:
         if interactive:
             say("Choose ingress:")
@@ -997,7 +1074,7 @@ def ask_install_questions(args: argparse.Namespace) -> None:
                 choice = "1"
             args.ingress = {"1": "local", "2": "tailscale", "3": "cloudflare", "4": "both", "5": "ngrok"}.get(choice, choice)
             if args.ingress not in INGRESS_CHOICES:
-                die(f"invalid choice: {choice}", 2)
+                die("Select one of the listed ingress options.", 2)
         else:
             args.ingress = "local"
     if not getattr(args, "private_connectivity", None):
@@ -1012,7 +1089,7 @@ def ask_install_questions(args: argparse.Namespace) -> None:
                 pc = "1"
             args.private_connectivity = {"1": "none", "2": "tailscale", "3": "mesh"}.get(pc, pc)
             if args.private_connectivity not in PRIVATE_CONNECTIVITY_CHOICES:
-                die(f"invalid choice: {pc}", 2)
+                die("Select one of the listed private connectivity options.", 2)
         else:
             args.private_connectivity = "none"
     if args.ingress in ("cloudflare", "both", "ngrok") and not args.host and interactive:
@@ -1020,6 +1097,25 @@ def ask_install_questions(args: argparse.Namespace) -> None:
             args.host = input("Stable public hostname (e.g. loopback.example.com): ").strip() or None
         except EOFError:
             args.host = None
+    if args.ingress in ("cloudflare", "both") and interactive and not any(
+            (args.cloudflare_config, args.cloudflare_tunnel_id, args.cloudflare_token_file)):
+        choices = found.get("cloudflare_configs") or []
+        for path in choices:
+            say(f"  Existing Cloudflare configuration found at {path}")
+        say("Use an existing Cloudflare tunnel. Never paste a tunnel token into this prompt.")
+        try:
+            option = input("1) Import YAML path  2) Private token file path  3) Named tunnel ID  4) Set up later [4] ").strip()
+            if option == "1":
+                default = choices[0] if len(choices) == 1 else ""
+                args.cloudflare_config = input(f"Configuration path [{default}] ").strip() or default
+            elif option == "2":
+                args.cloudflare_token_file = input("Private file path (not the token) ").strip()
+            elif option == "3":
+                args.cloudflare_tunnel_id = input("Tunnel UUID ").strip()
+            elif option not in {"", "4"}:
+                die("Choose 1, 2, 3 or 4.", 2)
+        except EOFError:
+            die("Installation cancelled while selecting Cloudflare credentials.", 2)
     if args.ingress == "ngrok" and not args.ngrok_config and interactive:
         try:
             args.ngrok_config = input("Existing ngrok v3 configuration file: ").strip() or None
@@ -1030,6 +1126,16 @@ def ask_install_questions(args: argparse.Namespace) -> None:
             die("ngrok needs --host and --ngrok-config with a stable HTTPS endpoint", 2)
         if not confirm("Expose this MCP endpoint through public ngrok HTTPS?", assume_yes=args.yes):
             die("public ngrok exposure needs confirmation or --yes", 2)
+        args.public_confirmed = True
+    if args.ingress in ("tailscale", "both") and not args.tailscale_mode and interactive and not args.yes:
+        try:
+            choice = input("1) Private Tailscale Serve  2) Public Funnel [1] ").strip() or "1"
+        except EOFError:
+            die("Installation cancelled while selecting Tailscale mode.", 2)
+        if choice not in {"1", "2"}:
+            die("Choose 1 or 2.", 2)
+        args.tailscale_mode = "serve" if choice == "1" else "funnel"
+    args.tailscale_mode = args.tailscale_mode or "serve"
     if args.ingress in ("tailscale", "both") and args.tailscale_mode == "funnel":
         msg = "Tailscale Funnel exposes Loopback to the PUBLIC internet (OAuth still required). Continue?"
         if not confirm(msg, default=False, assume_yes=args.yes):
@@ -1038,36 +1144,121 @@ def ask_install_questions(args: argparse.Namespace) -> None:
                 args.tailscale_mode = "serve"
             else:
                 die("--tailscale-mode funnel needs --yes in non-interactive mode", 2)
+        else:
+            args.public_confirmed = True
+    if interactive and not args.yes and os.environ.get("LOOPBACK_INSTALL_YES") != "1":
+        if args.ingress in ("tailscale", "both") and sys.platform.startswith("linux"):
+            if (found.get("tailscale") or {}).get("state") == "NeedsLogin":
+                args.tailscale_login = confirm("Enroll this computer with sudo tailscale up using your browser?")
+            if not args.tailscale_sudo:
+                args.tailscale_sudo = confirm(f"Use normal sudo for the Tailscale {args.tailscale_mode} rule during installation only?")
+        if not (args.no_service or args.no_autostart or args.enable_linger) and sys.platform.startswith("linux") and shutil.which("loginctl"):
+            args.enable_linger = confirm("Enable loginctl linger for this user so the gateway can start before login? This may ask for sudo.")
+        from optional_tools import AGENT_BROWSER_VERSION, browser_platform, find_browser
+
+        if not args.install_agent_browser and browser_platform() and not find_browser():
+            args.install_agent_browser = confirm(
+                f"Install the verified agent-browser {AGENT_BROWSER_VERSION} CLI for this user? Browser policy stays disabled by default.")
+        if args.install_agent_browser and not args.install_browser_engine:
+            args.install_browser_engine = confirm("Also run the vendor's agent-browser install to download its browser engine?")
+    if args.tailscale_sudo and args.ingress not in ("tailscale", "both"):
+        die("--tailscale-sudo requires Tailscale ingress", 2)
 
 
-def create_or_update_venv(cfg: Path, src: Path, report: Report, os_meta: dict[str, Any]) -> Path | None:
+def prepare_optional_tools(args: argparse.Namespace, report: Report) -> None:
+    """Opt-in browser installation, independent of permission to use it."""
+    from optional_tools import find_browser, provision_browser, version
+
+    if not args.install_agent_browser and not args.install_browser_engine:
+        return
+    try:
+        path = find_browser()
+        if args.install_agent_browser and not path:
+            path = str(provision_browser())
+        if not path:
+            raise ValueError("Install the agent-browser CLI first.")
+        installed = version(path)
+        report.step("agent-browser CLI", bool(installed), f"{path} version {installed or 'unknown'}", level="warning")
+        if args.install_browser_engine and installed:
+            result = run([path, "install"], timeout=900)
+            report.step("browser engine installation", result.returncode == 0,
+                        "Run browser_open on an approved fixture to verify usability." if not result.returncode else
+                        "Vendor installation failed. Check operating system, architecture and browser dependencies.",
+                        level="warning")
+    except (OSError, ValueError, RuntimeError) as exc:
+        report.step("optional browser", False, str(exc), level="warning")
+
+
+def import_cloudflare(ctx: Any, filename: str, host: str) -> None:
+    """Reference the owner's YAML file. Leave all of its routes and contents intact."""
+    path = Path(filename).expanduser().resolve()
+    if not path.is_file() or not os.access(path, os.R_OK):
+        raise ValueError("Cloudflare config file is missing or unreadable")
+    if not host or host in ("localhost", "127.0.0.1"):
+        raise ValueError("Provide the existing public hostname with --host HOST")
+    current = ctx.config.data["ingress"]["cloudflare"]
+    if ctx.ingress is None:
+        raise ValueError("Ingress module is not installed")
+    if (ctx.ingress.cloudflared_pid() or ctx.ingress._systemd_connector(None)) and (
+            not current.get("config_file") or Path(current["config_file"]).expanduser().resolve() != path):
+        raise ValueError("The current connector is supervised. Its configuration was left unchanged.")
+    from install_discovery import verify_cloudflare_config
+    verify_cloudflare_config(path, host, ctx.config.port)
+    ctx.config.save({"ingress": {"cloudflare": {"enabled": True, "hostname": host,
+                     "config_file": str(path), "tunnel_id": None, "token_file": None}}}, actor="cli")
+    ctx.refresh_auth_urls()
+
+
+def create_or_update_venv(cfg: Path, src: Path, report: Report, os_meta: dict[str, Any],
+                          *, backup: Path | None = None, base: str | None = None) -> Path | None:
+    """Keep a known-good environment intact until the replacement has proved usable."""
     venv = cfg / "venv"
     py = venv_python(cfg)
-    current = sys.version_info[:2]
-    if py.exists():
-        have = python_version_of(py)
-        if have is None or have != current:
-            old = cfg / f"venv.old-{time.strftime('%Y%m%d-%H%M%S')}"
+    python = base or sys.executable
+    expected = python_version_of(python) if base else sys.version_info[:2]
+    req = str(src / "requirements.txt")
+    validate = [str(py), "-c", "import uvicorn, starlette, jwt, mcp, httpx, multipart, cryptography"]
+    pip = [str(py), "-m", "pip", "install", "--disable-pip-version-check", "--no-input", "-q"]
+    if venv.is_symlink():
+        report.step("virtualenv", False, "Refusing to replace a linked Python environment")
+        return None
+    if py.exists() and expected and python_version_of(py) == expected:
+        # Avoid network access and in-place dependency churn on a repeat installation.
+        dry_run = run([*pip, "--dry-run", "--no-index", "-r", req], timeout=180)
+        if not dry_run.returncode and not run(validate, timeout=120).returncode:
+            report.step("Python dependencies", True, "existing environment satisfies requirements.txt")
+            return py
+    old = backup / "venv" if backup is not None else cfg / f"venv.old-{time.time_ns()}"
+    moved = installed = False
+    try:
+        if venv.exists():
+            if old.exists() or old.is_symlink():
+                report.step("virtualenv", False, "Existing environment backup left intact")
+                return None
             os.replace(venv, old)
-            report.step("existing venv replaced", True, f"python {have} -> {current[0]}.{current[1]}")
-    if not py.exists():
-        res = run([sys.executable, "-m", "venv", str(venv)], timeout=600)
-        if res.returncode != 0 or not py.exists():
+            moved = True
+        # Console script shebangs refer to this exact path. Do not relocate a newly built venv.
+        res = run([python, "-m", "venv", str(venv)], timeout=600)
+        if res.returncode or not py.exists():
             hint = VENV_HINTS.get(os_meta.get("pkg_manager") or "", "install the python3 venv/ensurepip package")
             report.step("create virtualenv", False, tail_text(res.stderr, 5), fix=hint)
             return None
-    report.step("virtualenv", True, str(venv))
-    run([str(py), "-m", "pip", "install", "--disable-pip-version-check", "-q", "--upgrade", "pip"], timeout=600)
-    res = run([str(py), "-m", "pip", "install", "--disable-pip-version-check", "-q", "-r",
-               str(src / "requirements.txt")], timeout=1800)
-    if res.returncode != 0:
-        report.step("install Python dependencies", False, tail_text(res.stderr or res.stdout, 10),
-                    fix="check network access to PyPI, then rerun the installer")
-        return None
-    report.step("Python dependencies", True, "requirements.txt")
-    for old in cfg.glob("venv.old-*"):
-        shutil.rmtree(old, ignore_errors=True)
-    return py
+        report.step("virtualenv", True, str(venv))
+        res = run([*pip, "-r", req], timeout=1800)
+        if not res.returncode:
+            res = run(validate, timeout=120)
+        if res.returncode:
+            report.step("install Python dependencies", False, tail_text(res.stderr or res.stdout, 10),
+                        fix="check package index access and Python compatibility, then rerun the installer")
+            return None
+        installed = True
+        report.step("Python dependencies", True, "requirements.txt and import check")
+        return py
+    finally:
+        if not installed and moved:
+            shutil.rmtree(venv, ignore_errors=True)
+            os.replace(old, venv)
+            report.step("previous Python environment", True, "restored")
 
 
 def cmd_install(args: argparse.Namespace) -> int:
@@ -1101,14 +1292,22 @@ def cmd_install(args: argparse.Namespace) -> int:
     from install_discovery import inventory
 
     found = inventory(Path(ident.home))
-    report.set("discovery", found)
+    report.set("discovery", {**found, "ssh_aliases": len(found["ssh_aliases"]),
+                            "cloudflare_configs": len(found["cloudflare_configs"])})
     say("\nLocal infrastructure inventory (read-only; no remote hosts contacted)")
     for name, available in found["binaries"].items():
         say(f"  {name:12} {'available' if available else 'not installed'}")
     say(f"  Tailscale    {found['tailscale']['state']}; existing routes: {found['tailscale']['routes']}")
-    say(f"  SSH aliases  {', '.join(found['ssh_aliases'][:12]) or 'none observed'} ({found['ssh_config']})")
+    say(f"  SSH aliases  {len(found['ssh_aliases'])} observed ({found['ssh_config']})")
     say("Existing routes remain externally owned. Installation does not replace them.")
-    ask_install_questions(args)
+    ask_install_questions(args, found)
+    if getattr(args, "tailscale_login", False):
+        if not shutil.which("sudo") or not shutil.which("tailscale"):
+            die("Tailscale enrollment needs sudo and an installed Tailscale client.", 2)
+        # The enrollment URL is displayed only on the user's terminal, never in the report.
+        if subprocess.call(["sudo", "tailscale", "up"]) != 0:
+            die("Tailscale enrollment did not complete. Rerun the installer to resume.", 1)
+    prepare_optional_tools(args, report)
 
     cfg.mkdir(parents=True, exist_ok=True)
     if not WINDOWS:
@@ -1128,49 +1327,49 @@ def cmd_install(args: argparse.Namespace) -> int:
             return 1
     report.set("previous_version", previous)
 
-    if args.skip_venv:
-        py = Path(args.python_override or sys.executable)
-        res = run([str(py), "-c", "import uvicorn, starlette, jwt, mcp, httpx"], timeout=60)
-        if res.returncode != 0:
-            report.step("python override (test-only)", False, tail_text(res.stderr, 3))
-            report.save()
-            return 1
-        atomic_write(cfg / "python-override", str(py) + "\n")
-        report.step("python override (test-only)", True, str(py))
-    else:
-        try:
-            (cfg / "python-override").unlink()
-        except OSError:
-            pass
-        py = create_or_update_venv(cfg, src, report, meta)  # type: ignore[assignment]
-        if py is None:
-            report.save()
-            say(f"\nResume: fix the problem above, then rerun: {sys.executable} {src / 'runtime' / 'cli.py'} install")
-            return 1
-
+    staging = saved = None
+    svc = service_manager(cfg, ident)
+    was_active = False
     try:
         staging = stage_runtime(src, cfg)
         errors = compile_check(staging)
         if errors:
-            shutil.rmtree(staging, ignore_errors=True)
             report.step("runtime compile check", False, "; ".join(errors)[:600])
             report.save()
             return 1
         if (cfg / "server.py").exists():
-            # Keep the previous runtime (v3 or v4) so 'loopback rollback' can return to it.
             label = re.sub(r"[^A-Za-z0-9.]+", "_", previous or "unknown")
-            saved = snapshot_runtime(cfg, service_manager(cfg, ident), f"{label}-{time.strftime('%Y%m%d-%H%M%S')}")
+            saved = snapshot_runtime(cfg, svc, f"{label}-{time.strftime('%Y%m%d-%H%M%S')}")
+            was_active = bool(svc.status().get("active"))
             report.step("previous runtime saved", True, str(saved))
-            move_runtime(staging, cfg)
-            shutil.rmtree(staging, ignore_errors=True)
+        if args.skip_venv:
+            py = Path(args.python_override or sys.executable)
+            res = run([str(py), "-c", "import uvicorn, starlette, jwt, mcp, httpx"], timeout=60)
+            if res.returncode:
+                report.step("python override (test-only)", False, tail_text(res.stderr, 3))
+                report.save()
+                return 1
+            atomic_write(cfg / "python-override", str(py) + "\n")
+            report.step("python override (test-only)", True, str(py))
         else:
-            deploy_staged(staging, cfg)
+            py = create_or_update_venv(cfg, src, report, meta, backup=saved)
+            if py is None:
+                report.save()
+                say(f"\nResume: fix the problem above, then rerun: {sys.executable} {src / 'runtime' / 'cli.py'} install")
+                return 1
+            (cfg / "python-override").unlink(missing_ok=True)
+        deploy_staged(staging, cfg)
         fix_permissions(cfg)
         report.step("runtime files", True, f"v{source_version(src)} -> {cfg}")
-    except Exception as exc:  # noqa: BLE001
-        report.step("runtime files", False, str(exc))
+    except (Exception, KeyboardInterrupt) as exc:
+        report.step("runtime files", False, str(exc) or "installation interrupted")
+        if saved:
+            recover_reinstall(cfg, saved, svc, report, was_active)
         report.save()
         return 1
+    finally:
+        if staging is not None:
+            shutil.rmtree(staging, ignore_errors=True)
     try:
         where = install_cli_wrapper(src, cfg)
         report.step("CLI", True, where)
@@ -1185,27 +1384,50 @@ def cmd_install(args: argparse.Namespace) -> int:
     for flag, value in (("--host", args.host), ("--port", args.port),
                         ("--cloudflare-token-file", args.cloudflare_token_file),
                         ("--cloudflare-tunnel-id", args.cloudflare_tunnel_id),
+                        ("--cloudflare-config", args.cloudflare_config),
                         ("--ngrok-config", args.ngrok_config), ("--settings-file", args.settings_file)):
         if value:
             argv += [flag, str(value)]
     for flag, value in (("--no-service", args.no_service), ("--no-autostart", args.no_autostart),
-                        ("--yes", args.yes), ("--allow-root", args.allow_root), ("--skip-venv", args.skip_venv)):
+                        ("--yes", args.yes), ("--allow-root", args.allow_root), ("--skip-venv", args.skip_venv),
+                        ("--enable-linger", args.enable_linger), ("--tailscale-sudo", args.tailscale_sudo),
+                        ("--public-confirmed", args.public_confirmed)):
         if value:
             argv.append(flag)
     env = dict(os.environ, LOOPBACK_CONFIG_DIR=str(cfg))
     try:
-        return subprocess.call(argv, env=env)
-    except OSError as exc:
+        rc = subprocess.call(argv, env=env)
+    except (OSError, KeyboardInterrupt) as exc:
         say(f"{FAIL_MARK} could not run stage 2 with {py}: {exc}", err=True)
+        rc = 1
+    if rc and saved:
+        report.data = read_json(report.path, report.data)
+        recover_reinstall(cfg, saved, svc, report, was_active)
+        report.save()
+    if rc:
         say("Resume with: loopback repair", err=True)
-        return 1
+    return rc
+
+
+def recover_reinstall(cfg: Path, backup: Path, svc: Any, report: Report, was_active: bool) -> None:
+    """Return a failed repeat install to its previous runtime and running state."""
+    report.set("ok", False)
+    try:
+        restore_runtime_backup(cfg, backup, svc, report, restore_config=True)
+        if was_active:
+            start_any(cfg, report)
+            health = wait_health(read_port(cfg), gateway_timeout_for(cfg))
+            report.step("previous gateway", version_matches(health, installed_version(backup)), "version checked")
+    except Exception as exc:
+        report.step("restore previous installation", False, str(exc),
+                    fix=f"check 'loopback rollback --to {backup.name}'")
 
 
 def apply_ingress(ctx: Any, args: argparse.Namespace, report: Report) -> None:
     if args.ingress == "ngrok":
         try:
             ctx.ingress.apply_ngrok(True, hostname=args.host,
-                                    config_file=str(Path(args.ngrok_config).expanduser().resolve()), confirm_public=True)
+                                    config_file=str(Path(args.ngrok_config).expanduser().resolve()), confirm_public=args.public_confirmed)
             ctx.ingress.stop_ngrok()
             report.step("ngrok ingress", True, "configured; gateway supervises the connector")
         except Exception as exc:
@@ -1222,8 +1444,15 @@ def apply_ingress(ctx: Any, args: argparse.Namespace, report: Report) -> None:
             report.step("tailscale ingress", None, "configured, apply from dashboard", level="warning")
         else:
             try:
-                im.apply_tailscale(True, args.tailscale_mode, 443, confirm_public=args.tailscale_mode == "funnel")
-                report.step("tailscale ingress", True, f"mode={args.tailscale_mode}")
+                if args.tailscale_sudo and sys.stdin.isatty():
+                    if subprocess.call(["sudo", "-v"]) != 0:
+                        raise ValueError("Tailscale changes were not authorized")
+                ts = ctx.config.data["ingress"]["tailscale"]
+                result = im.apply_tailscale(True, args.tailscale_mode or "serve", int(ts.get("https_port") or 443),
+                                             confirm_public=args.public_confirmed, use_sudo=args.tailscale_sudo)
+                verified = result["verification"]["state"] == "ok"
+                report.step("tailscale ingress", True if verified else None,
+                            f"mode={args.tailscale_mode or 'serve'}" + ("" if verified else ", health pending"), level="warning")
             except Exception as exc:  # noqa: BLE001
                 report.step("tailscale ingress", None, f"not applied: {exc}", level="warning",
                             fix="run 'tailscale up', then enable Tailscale in the dashboard (Ingress)")
@@ -1231,10 +1460,17 @@ def apply_ingress(ctx: Any, args: argparse.Namespace, report: Report) -> None:
         if not args.host:
             report.step("cloudflare ingress", None, "no hostname given; finish in the dashboard (Ingress)",
                         level="warning")
+        elif args.cloudflare_config:
+            try:
+                import_cloudflare(ctx, args.cloudflare_config, args.host)
+                report.step("cloudflare ingress", None, f"{args.host} routes validated, health pending", level="warning")
+            except (OSError, ValueError, RuntimeError) as exc:
+                report.step("cloudflare ingress", False, str(exc), level="warning",
+                            fix="check the existing YAML and rerun with --cloudflare-config")
         elif im is None or not (args.cloudflare_token_file or args.cloudflare_tunnel_id):
             report.step("cloudflare ingress", None,
-                        f"{args.host}: configured, apply from dashboard (needs a tunnel token file or tunnel id)",
-                        level="warning", fix="rerun with --cloudflare-token-file / --cloudflare-tunnel-id or use the dashboard")
+                        f"{args.host} is not configured. Finish in the dashboard.",
+                        level="warning", fix="supply --cloudflare-config, --cloudflare-token-file or --cloudflare-tunnel-id")
         else:
             token_file = str(Path(args.cloudflare_token_file).expanduser().resolve()) if args.cloudflare_token_file else None
             try:
@@ -1245,7 +1481,7 @@ def apply_ingress(ctx: Any, args: argparse.Namespace, report: Report) -> None:
                     im.stop_cloudflare()
                 except Exception:  # noqa: BLE001
                     pass
-                report.step("cloudflare ingress", True, args.host)
+                report.step("cloudflare ingress", None, f"{args.host} configured, gateway health pending", level="warning")
             except Exception as exc:  # noqa: BLE001
                 report.step("cloudflare ingress", None, f"not applied: {exc}", level="warning",
                             fix="check the tunnel in the dashboard (Ingress -> Cloudflare -> Diagnostics)")
@@ -1267,7 +1503,9 @@ def start_gateway(cfg: Path, ident: Any, port: int, args: argparse.Namespace, re
         if res.get("backup"):
             report.step("previous unit backed up", True, res["backup"])
         if res.get("linger"):
-            report.step("start at boot (linger)", "enabled" in res["linger"], res["linger"], level="warning")
+            state = svc.enable_linger() if args.enable_linger and res.get("ok") else res["linger"]
+            report.step("start at boot (linger)", True if state == "enabled" else None, state, level="warning",
+                        fix="enable linger for this account if startup before login is required")
         if not res.get("ok"):
             res2 = svc.start()
             report.step("fallback start (pid file)", res2.get("ok"), res2.get("detail", ""))
@@ -1286,6 +1524,30 @@ def print_recovery(cfg: Path) -> None:
     say("  loopback logs -n 200   recent server log (redacted)")
     say("  loopback rollback      restore the previous runtime")
     say(f"  config + backups:      {cfg}")
+
+
+def ingress_readiness(ctx: Any, args: argparse.Namespace, report: Report) -> dict[str, str]:
+    """Verify each configured origin independently, including a requested but deferred provider."""
+    requested = {"cloudflare", "tailscale"} if args.ingress == "both" else {args.ingress}
+    requested.discard("local")
+    requested.discard(None)
+    results = {key: "UNKNOWN" for key in sorted(requested)}
+    for authority in ctx.config.public_authorities():
+        status, _, _ = http(f"https://{authority}/healthz", timeout=10, follow=False)
+        report.step(f"public health https://{authority}", status == 200 if status else None,
+                    f"HTTP {status}" if status else "unreachable from this device", level="warning",
+                    fix="DNS/tunnel can take a minute. Check the dashboard (Ingress).")
+        discovery = report_public_oauth(report, authority)
+        provider = ctx.config.dashboard_endpoint(authority)["provider"].lower().split()[0]
+        if provider in requested:
+            # An already active route must not certify a failed change to another endpoint.
+            desired = args.host if provider != "tailscale" else None
+            if desired and desired.lower().rstrip(".") != authority:
+                continue
+            if provider == "tailscale" and args.tailscale_mode != ctx.config.data["ingress"]["tailscale"]["mode"]:
+                continue
+        results[provider] = "UNKNOWN" if not status else "PASS" if status == 200 and discovery else "FAIL"
+    return results
 
 
 def install_stage2(args: argparse.Namespace) -> int:
@@ -1324,8 +1586,6 @@ def install_stage2(args: argparse.Namespace) -> int:
             updates.setdefault("mesh_setup", {})["enabled"] = True
         if args.port:
             updates["port"] = int(args.port)
-        if args.ingress in ("cloudflare", "both") and args.host:
-            updates["public_host"] = args.host
         ctx.config.save(updates, actor="installer")
         ctx.refresh_auth_urls()
         report.step("config.json", True, f"port={ctx.config.port}")
@@ -1365,7 +1625,8 @@ def install_stage2(args: argparse.Namespace) -> int:
     apply_ingress(ctx, args, report)
     port = ctx.config.port
     start_gateway(cfg, ident, port, args, report)
-    timeout = max(20, int(ctx.config.data.get("startup_timeout") or 15) * 2)
+    timeout = gateway_startup_timeout(ctx.config.data.get("startup_timeout"))
+    say(f"Waiting up to {timeout}s for the gateway to start...")
     health = wait_health(port, timeout)
     if not report.step("health", bool(health), f"http://127.0.0.1:{port}/healthz" + (f" v{health.get('version')}" if health else ""),
                        fix="loopback logs -n 100"):
@@ -1384,10 +1645,9 @@ def install_stage2(args: argparse.Namespace) -> int:
     res = verify_mcp(ctx.auth, port)
     report.step("MCP initialize", res.get("ok"), res.get("detail") or f"{(res.get('server') or {}).get('name', '')} protocol={res.get('protocol')}",
                 fix="loopback logs; loopback doctor --deep")
-    for host in ctx.config.public_hosts():
-        status, _, _ = http(f"https://{host}/healthz", timeout=10)
-        report.step(f"public health https://{host}", status == 200, f"HTTP {status}", level="warning",
-                    fix="DNS/tunnel can take a minute; check the dashboard (Ingress)")
+    routes = ingress_readiness(ctx, args, report)
+    report.set("readiness", {"local": "PASS" if res.get("ok") else "FAIL", "ingress_and_discovery": routes,
+                             "client_authorization": "UNKNOWN"})
     code = ctx.auth.create_enrollment(600)
     url = f"http://127.0.0.1:{port}/admin/enroll#code={code}"
     report.set("enrollment_url", f"http://127.0.0.1:{port}/admin/enroll#code=[REDACTED]")
@@ -1399,10 +1659,16 @@ def install_stage2(args: argparse.Namespace) -> int:
     report.set("phase", "done")
     report.save()
     say("")
-    say(f"{OK_MARK if ok else FAIL_MARK} Loopback {cli_version()} {'installed' if ok else 'installed with errors'}")
+    pending = any(value != "PASS" for value in routes.values())
+    mark = FAIL_MARK if not ok else WARN_MARK if pending else OK_MARK
+    say(f"{mark} Loopback {cli_version()} {'installed locally' if ok else 'installed with errors'}")
+    for name, verdict in routes.items():
+        say(f"  {name} health and OAuth discovery  {verdict}")
+    say("  Client OAuth authorization  UNKNOWN until a client completes enrollment")
     say(f"  MCP endpoint (local): http://127.0.0.1:{port}/mcp")
-    for host in ctx.config.public_hosts():
-        say(f"  MCP endpoint (public): https://{host}/mcp")
+    for host in ctx.config.public_authorities():
+        say(f"  MCP endpoint (ingress): https://{host}/mcp")
+        say(f"  Dashboard (ingress):    https://{host}/admin")
     say(f"  Dashboard:            http://127.0.0.1:{port}/admin")
     say("")
     say("Recovery: open this one-time link on this machine within 10 minutes to reset the dashboard password:")
@@ -1435,40 +1701,21 @@ def detect_ingress(cfg: Path) -> list[str]:
     return out or ["local"]
 
 
-def ensure_venv_for_upgrade(cfg: Path, src: Path, report: Report) -> bool:
+def ensure_venv_for_upgrade(cfg: Path, src: Path, report: Report, backup: Path | None = None) -> bool:
     if (cfg / "python-override").exists() and not venv_python(cfg).exists():
         report.step("python dependencies", True, "test-only python override; skipped")
         return True
-    py = venv_python(cfg)
     base = shutil.which("python3") or shutil.which("python") or sys.executable
-    base_ver = python_version_of(base) if base else None
-    have = python_version_of(py) if py.exists() else None
-    if have is None or (base_ver and base_ver >= MIN_PY and base_ver != have):
-        old = cfg / f"venv.old-{time.strftime('%Y%m%d-%H%M%S')}"
-        if (cfg / "venv").exists():
-            os.replace(cfg / "venv", old)
-        res = run([base, "-m", "venv", str(cfg / "venv")], timeout=600)
-        if res.returncode != 0:
-            if old.exists():
-                shutil.rmtree(cfg / "venv", ignore_errors=True)
-                os.replace(old, cfg / "venv")
-            report.step("recreate venv", False, tail_text(res.stderr, 5))
-            return False
-        report.step("venv recreated", True, f"python {have} -> {base_ver}")
-    res = run([str(py), "-m", "pip", "install", "--disable-pip-version-check", "-q", "-r",
-               str(src / "requirements.txt")], timeout=1800)
-    if not report.step("python dependencies", res.returncode == 0, tail_text(res.stderr, 8) if res.returncode else "ok"):
-        return False
-    for old in cfg.glob("venv.old-*"):
-        shutil.rmtree(old, ignore_errors=True)
-    return True
+    if (python_version_of(base) or ()) < MIN_PY:
+        base = getattr(sys, "_base_executable", None) or sys.executable
+    return create_or_update_venv(cfg, src, report, os_info(), backup=backup, base=base) is not None
 
 
-def post_upgrade_checks(cfg: Path, new_version: str, report: Report, timeout: float = 40) -> list[str]:
+def post_upgrade_checks(cfg: Path, new_version: str, report: Report, timeout: float | None = None) -> list[str]:
     """Critical checks after starting the new runtime; returns failure reasons."""
     port = read_port(cfg)
     failures = []
-    health = wait_health(port, timeout)
+    health = wait_health(port, gateway_timeout_for(cfg) if timeout is None else timeout)
     if not report.step("health", bool(health), f"version {health.get('version') if health else 'n/a'}"):
         failures.append("gateway did not answer /healthz")
         return failures
@@ -1484,9 +1731,10 @@ def post_upgrade_checks(cfg: Path, new_version: str, report: Report, timeout: fl
     res = helper_json(cfg, "verify-mcp", "--port", str(port))
     if not report.step("MCP initialize", res.get("ok"), res.get("detail") or res.get("error") or "ok"):
         failures.append("MCP initialize failed")
-    for host in res.get("public_hosts") or []:
+    for host in res.get("public_authorities", res.get("public_hosts")) or []:
         st, _, _ = http(f"https://{host}/healthz", timeout=10)
         report.step(f"public health https://{host}", st == 200, f"HTTP {st}", level="warning")
+        report_public_oauth(report, host)
     return failures
 
 
@@ -1508,10 +1756,27 @@ def restart_after_swap(cfg: Path, svc: Any, report: Report, replace_unit: bool) 
 def restore_runtime_backup(cfg: Path, backup: Path, svc: Any, report: Report, *, restore_config: bool) -> None:
     """Copy runtime (and optionally config/unit/CLI snapshot) from ``backup`` back into ``cfg``."""
     svc.stop()
-    stamp = time.strftime("%Y%m%d-%H%M%S")
+    stamp = f"{time.strftime('%Y%m%d-%H%M%S')}-{time.time_ns()}"
     replaced = cfg / "backups" / f"replaced-{installed_version(cfg) or 'unknown'}-{stamp}".replace("/", "_")
-    move_runtime(cfg, replaced)
-    copy_runtime(backup, cfg)
+    replaced.mkdir(parents=True, mode=0o700)
+    copy_runtime(cfg, replaced)
+    staging = cfg / f".staging-restore-{time.time_ns()}"
+    staging.mkdir(mode=0o700)
+    try:
+        copy_runtime(backup, staging)
+        deploy_staged(staging, cfg)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    if (backup / "venv").is_dir() and not (backup / "venv").is_symlink():
+        if (cfg / "venv").exists():
+            os.replace(cfg / "venv", replaced / "venv")
+        try:
+            os.replace(backup / "venv", cfg / "venv")
+        except BaseException:
+            if (replaced / "venv").exists():
+                os.replace(replaced / "venv", cfg / "venv")
+            raise
+        report.step("Python environment", True, "restored at its original path")
     if restore_config and (backup / "_config").is_dir():
         snap = replaced / "_config"
         snap.mkdir(parents=True, exist_ok=True)
@@ -1657,6 +1922,13 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         report.save()
         return 1
     report.step("stage + compile check", True, staging.name)
+    try:
+        runtime_backup = snapshot_runtime(cfg, svc, f"{label}-{stamp}")
+    except OSError as exc:
+        shutil.rmtree(staging, ignore_errors=True)
+        report.step("previous runtime snapshot", False, str(exc))
+        report.save()
+        return 1
     svc.stop()
     from service import stop_legacy_tunnel
 
@@ -1668,12 +1940,10 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
             stop_ingress(load_ctx(cfg))
         except BaseException:  # noqa: BLE001
             pass
-    runtime_backup = snapshot_runtime(cfg, svc, f"{label}-{stamp}")
     report.step("previous runtime saved", True, str(runtime_backup))
     report.set("runtime_backup", str(runtime_backup))
     try:
-        move_runtime(staging, cfg)
-        shutil.rmtree(staging, ignore_errors=True)
+        deploy_staged(staging, cfg)
         fix_permissions(cfg)
         report.step("runtime swapped", True, f"v{new}")
     except Exception as exc:  # noqa: BLE001
@@ -1683,8 +1953,11 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
         install_cli_wrapper(src, cfg)
     except Exception as exc:  # noqa: BLE001
         report.step("CLI wrapper", False, str(exc), level="warning")
-    if not args.skip_venv and not ensure_venv_for_upgrade(cfg, src, report):
-        return _upgrade_abort(cfg, runtime_backup, svc, report, "dependency installation failed")
+    try:
+        if not args.skip_venv and not ensure_venv_for_upgrade(cfg, src, report, runtime_backup):
+            return _upgrade_abort(cfg, runtime_backup, svc, report, "dependency installation failed")
+    except (OSError, KeyboardInterrupt) as exc:
+        return _upgrade_abort(cfg, runtime_backup, svc, report, str(exc) or "dependency installation interrupted")
     mig = helper_json(cfg, "migrate")
     if not report.step("migrations", mig.get("ok"), mig.get("detail") or mig.get("error") or ""):
         return _upgrade_abort(cfg, runtime_backup, svc, report, "migration failed")
@@ -1712,13 +1985,18 @@ def cmd_upgrade(args: argparse.Namespace) -> int:
     return 0
 
 
+def version_matches(health: dict | None, expected: str | None) -> bool:
+    return bool(health and expected and str(health.get("version") or "") == expected)
+
+
 def _upgrade_abort(cfg: Path, runtime_backup: Path, svc: Any, report: Report, reason: str) -> int:
     say(f"\n{FAIL_MARK} upgrade failed: {reason}. Restoring the previous runtime...", err=True)
     try:
         restore_runtime_backup(cfg, runtime_backup, svc, report, restore_config=True)
         start_any(cfg, report)
-        health = wait_health(read_port(cfg), 40)
-        report.step("previous version healthy", bool(health), f"version {health.get('version') if health else 'n/a'}")
+        health = wait_health(read_port(cfg), gateway_timeout_for(cfg))
+        report.step("previous version healthy", version_matches(health, installed_version(runtime_backup)),
+                    f"version {health.get('version') if health else 'n/a'}")
     except Exception as exc:  # noqa: BLE001
         report.step("restore previous runtime", False, str(exc),
                     fix=f"restore manually: loopback restore {cfg / 'backups'}/pre-upgrade-*.tar.gz")
@@ -1733,7 +2011,8 @@ def list_runtime_backups(cfg: Path) -> list[Path]:
     bdir = cfg / "backups"
     if not bdir.is_dir():
         return []
-    items = [p for p in bdir.iterdir() if p.is_dir() and p.name.startswith(("runtime-", "replaced-"))]
+    items = [p for p in bdir.iterdir() if not p.is_symlink() and p.is_dir()
+             and p.name.startswith(("runtime-", "replaced-")) and (p / "server.py").is_file()]
     return sorted(items, key=lambda p: p.stat().st_mtime, reverse=True)
 
 
@@ -1751,8 +2030,8 @@ def cmd_rollback(args: argparse.Namespace) -> int:
             say(f"{b.name}  version={installed_version(b)}  {time.strftime('%Y-%m-%d %H:%M', time.localtime(b.stat().st_mtime))}")
         return 0
     if args.to:
-        chosen = cfg / "backups" / args.to
-        if not chosen.is_dir():
+        chosen = next((item for item in backups if item.name == args.to), None)
+        if chosen is None:
             die(f"no runtime backup named {args.to} (see loopback rollback --list)", 2)
     else:
         runtime_only = [b for b in backups if b.name.startswith("runtime-")]
@@ -1781,13 +2060,14 @@ def cmd_rollback(args: argparse.Namespace) -> int:
     svc = service_manager(cfg, ident)
     restore_runtime_backup(cfg, chosen, svc, report, restore_config=True)
     req = cfg / "requirements.txt"
-    if req.exists() and venv_python(cfg).exists():
-        res = run([str(venv_python(cfg)), "-m", "pip", "install", "--disable-pip-version-check", "-q", "-r", str(req)],
-                  timeout=1800)
-        report.step("python dependencies", res.returncode == 0, tail_text(res.stderr, 5), level="warning")
+    if req.exists() and venv_python(cfg).exists() and not ensure_venv_for_upgrade(cfg, cfg, report):
+        report.set("ok", False)
+        report.save()
+        return 1
     start_any(cfg, report)
-    health = wait_health(read_port(cfg), 40)
-    ok = report.step("health", bool(health), f"version {health.get('version') if health else 'n/a'}",
+    health = wait_health(read_port(cfg), gateway_timeout_for(cfg))
+    ok = report.step("health", version_matches(health, installed_version(chosen)),
+                     f"expected {installed_version(chosen)}, running {health.get('version') if health else 'n/a'}",
                      fix="loopback logs; loopback restore <pre-rollback archive>")
     report.set("ok", ok)
     report.save()
@@ -1854,7 +2134,7 @@ def cmd_restore(args: argparse.Namespace) -> int:
     svc = service_manager(cfg, ident)
     res = svc.start()
     report.step("start", res.get("ok"), res.get("detail", ""))
-    health = wait_health(read_port(cfg), 40)
+    health = wait_health(read_port(cfg), gateway_timeout_for(cfg))
     ok = report.step("health", bool(health), "", fix=f"loopback logs; undo: loopback restore {safety}")
     report.set("ok", ok)
     report.save()
@@ -1863,16 +2143,11 @@ def cmd_restore(args: argparse.Namespace) -> int:
 
 # =============================================================== day-to-day commands
 def urls(cfg: Path) -> dict[str, Any]:
+    from config import public_authorities
+
     port = read_port(cfg)
     data = read_json(cfg / "config.json", {}) or {}
-    hosts = []
-    ing = data.get("ingress") or {}
-    if (ing.get("cloudflare") or {}).get("enabled") and ing["cloudflare"].get("hostname"):
-        hosts.append(ing["cloudflare"]["hostname"])
-    if (ing.get("tailscale") or {}).get("enabled") and ing["tailscale"].get("dns_name"):
-        hosts.append(str(ing["tailscale"]["dns_name"]).rstrip("."))
-    if (ing.get("ngrok") or {}).get("enabled") and ing["ngrok"].get("hostname"):
-        hosts.append(ing["ngrok"]["hostname"])
+    hosts = public_authorities(data)
     if not data:
         env = parse_env(cfg / "config.env")
         if (env.get("LOOPBACK_INGRESS") or "local") != "local" and env.get("LOOPBACK_PUBLIC_HOST"):
@@ -1906,7 +2181,7 @@ def cmd_up(args: argparse.Namespace) -> int:
     if not res.get("ok"):
         say(f"{FAIL_MARK} start failed: {res.get('detail')}", err=True)
         return 1
-    health = wait_health(svc.port, 40)
+    health = wait_health(svc.port, gateway_timeout_for(cfg))
     if not health:
         log = cfg / "server.log"
         if log.exists():
@@ -1964,7 +2239,7 @@ def cmd_restart(args: argparse.Namespace) -> int:
     require_installed(cfg)
     svc = service_manager(cfg)
     res = svc.restart()
-    health = wait_health(svc.port, 40) if res.get("ok") else None
+    health = wait_health(svc.port, gateway_timeout_for(cfg)) if res.get("ok") else None
     if health and ensure_cli_ingress(cfg):
         say(f"{OK_MARK} restarted (v{health.get('version')})")
         return 0
@@ -2551,8 +2826,7 @@ def cmd_repair(args: argparse.Namespace) -> int:
                 return 1
             svc.stop()
             snapshot_runtime(cfg, svc, f"{re.sub(r'[^A-Za-z0-9.]+', '_', installed_version(cfg) or 'unknown')}-{time.strftime('%Y%m%d-%H%M%S')}")
-            move_runtime(staging, cfg)
-            shutil.rmtree(staging, ignore_errors=True)
+            deploy_staged(staging, cfg)
             install_cli_wrapper(src, cfg)
             fix_permissions(cfg)
             report.step("runtime re-copied", True, f"v{source_version(src)} from {src}")
@@ -2586,7 +2860,7 @@ def cmd_repair(args: argparse.Namespace) -> int:
         report.step("service unit", res.get("ok"), f"{res.get('manager')} {res.get('path')}")
     else:
         svc.restart()
-    health = wait_health(read_port(cfg), 40)
+    health = wait_health(read_port(cfg), gateway_timeout_for(cfg))
     ok = report.step("health", bool(health), f"version {health.get('version') if health else 'n/a'}", fix="loopback logs")
     report.set("ok", ok)
     report.save()
@@ -2636,20 +2910,7 @@ def cmd_helper(args: argparse.Namespace) -> int:
                    "profile": ctx.policy.profile, "migrated": bool(cfg_data.get("_migrated_from")),
                    "detail": f"schema {cfg_data.get('schema_version')}, profile {ctx.policy.profile}"}
         elif args.helper_cmd == "import-cloudflare":
-            path = Path(args.config_file).expanduser().resolve()
-            if not path.is_file() or not os.access(path, os.R_OK):
-                raise ValueError("Cloudflare config file is missing or unreadable")
-            host = args.host or ctx.config.primary_host()
-            if host in ("localhost", "127.0.0.1"):
-                raise ValueError("Provide the existing public hostname with --host HOST")
-            current = ctx.config.data["ingress"]["cloudflare"]
-            if ctx.ingress is None:
-                raise ValueError("Ingress module is not installed")
-            if ctx.ingress.cloudflared_pid() and (not current.get("config_file") or
-                    Path(current["config_file"]).expanduser().resolve() != path):
-                raise ValueError("Run loopback down before importing a different tunnel config")
-            ctx.config.save({"ingress": {"cloudflare": {"enabled": True, "hostname": host,
-                                   "config_file": str(path), "tunnel_id": None, "token_file": None}}}, actor="cli")
+            import_cloudflare(ctx, args.config_file, args.host or ctx.config.primary_host())
             out = {"ok": True}
         elif args.helper_cmd == "start-ingress":
             from service import start_ingress
@@ -2658,6 +2919,7 @@ def cmd_helper(args: argparse.Namespace) -> int:
         elif args.helper_cmd == "verify-mcp":
             res = verify_mcp(ctx.auth, int(args.port or ctx.config.port), exec_command=args.exec)
             res["public_hosts"] = ctx.config.public_hosts()
+            res["public_authorities"] = ctx.config.public_authorities()
             res["home"] = ctx.identity.home
             res["sandbox"] = ctx.sandbox.status()
             out = res
@@ -2685,14 +2947,21 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp = add("install", cmd_install, "install or update this machine's Loopback")
     sp.add_argument("--non-interactive", action="store_true")
+    sp.add_argument("--public-confirmed", action="store_true", help=argparse.SUPPRESS)
     sp.add_argument("--ingress", choices=INGRESS_CHOICES)
     sp.add_argument("--private-connectivity", choices=PRIVATE_CONNECTIVITY_CHOICES,
                     help="private network between machines; 'mesh' records an opt-in Cloudflare Mesh plan (applied later with sudo)")
     sp.add_argument("--host", help="public FQDN (Cloudflare)")
     sp.add_argument("--port", type=int)
-    sp.add_argument("--tailscale-mode", choices=("serve", "funnel"), default="serve")
-    sp.add_argument("--cloudflare-token-file")
-    sp.add_argument("--cloudflare-tunnel-id")
+    sp.add_argument("--tailscale-mode", choices=("serve", "funnel"), help="Serve by default. Funnel requires public exposure consent.")
+    cf = sp.add_mutually_exclusive_group()
+    cf.add_argument("--cloudflare-token-file")
+    cf.add_argument("--cloudflare-tunnel-id")
+    cf.add_argument("--cloudflare-config", help="validate and reuse an existing cloudflared YAML file without changing its routes")
+    sp.add_argument("--enable-linger", action="store_true", help="enable systemd user services at boot with normal authorization")
+    sp.add_argument("--tailscale-sudo", action="store_true", help="use sudo for this installer's authorized Tailscale rule only")
+    sp.add_argument("--install-agent-browser", action="store_true", help="install the pinned native CLI without enabling browser policy")
+    sp.add_argument("--install-browser-engine", action="store_true", help="invoke agent-browser install to download its browser engine")
     sp.add_argument("--ngrok-config", help="existing ngrok v3 configuration file (not copied or printed)")
     sp.add_argument("--settings-file", default=os.environ.get("LOOPBACK_SETTINGS_FILE"), help="optional JSON installation settings")
     sp.add_argument("--no-service", action="store_true", help="do not install a service unit (use 'loopback up')")

@@ -145,6 +145,34 @@ def routes(ctx: Any) -> list[Route]:
         ctx.audit.record("discovery.rollback", "ok", target="dashboard", detail={"removed": len(result["removed"])})
         return JSONResponse(result)
 
+    async def identity_state(request: Request):
+        return JSONResponse(await asyncio.to_thread(_scanner(ctx).identity_state))
+
+    async def identity_link(request: Request):
+        body = await _body(request)
+        if body.get("confirm_same_machine") is not True:
+            return JSONResponse({"detail": "Confirm independently verified machine identity"}, status_code=400)
+        try:
+            result = await asyncio.to_thread(_scanner(ctx).link_hosts, _ids(body), note=body.get("note") or None)
+        except (ValueError, KeyError) as exc:
+            return _err(exc)
+        mapping = result["mapping"]
+        ctx.audit.record("discovery.identity_link", "ok", target="dashboard",
+                         detail={"mapping": mapping["id"], "members": len(mapping.get("members") or [])})
+        return JSONResponse(result)
+
+    async def identity_unlink(request: Request):
+        body = await _body(request)
+        mapping_id = str(body.get("mapping_id") or "")
+        if not mapping_id:
+            return JSONResponse({"detail": "mapping_id is required"}, status_code=400)
+        try:
+            result = await asyncio.to_thread(_scanner(ctx).unlink_mapping, mapping_id)
+        except KeyError as exc:
+            return _err(exc)
+        ctx.audit.record("discovery.identity_unlink", "ok", target="dashboard", detail={"mapping": mapping_id})
+        return JSONResponse(result)
+
     async def mesh_status(request: Request):
         import mesh
         import scan
@@ -170,6 +198,9 @@ def routes(ctx: Any) -> list[Route]:
         Route("/api/admin/discovery/enroll/plan", enroll_plan, methods=["POST"]),
         Route("/api/admin/discovery/enroll/apply", enroll_apply, methods=["POST"]),
         Route("/api/admin/discovery/enroll/rollback", enroll_rollback, methods=["POST"]),
+        Route("/api/admin/discovery/identity", identity_state, methods=["GET"]),
+        Route("/api/admin/discovery/identity/link", identity_link, methods=["POST"]),
+        Route("/api/admin/discovery/identity/unlink", identity_unlink, methods=["POST"]),
         Route("/api/admin/mesh", mesh_status, methods=["GET"]),
     ]
 

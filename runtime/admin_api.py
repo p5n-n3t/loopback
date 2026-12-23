@@ -6,6 +6,8 @@ Authentication and CSRF for ``/api/admin/*`` are enforced by the server's
 from __future__ import annotations
 
 import asyncio
+import json
+import math
 import os
 import shutil
 import socket
@@ -24,6 +26,13 @@ from config import validate as validate_config
 from context import AppContext
 from policy import PROFILES, PROFILE_ALIASES, PolicyError, StaleDecision
 from sandbox import SandboxManager
+from security_controls import SecurityControls
+from security_projection import project_events
+from security_limits import assess_disk_from_config, capabilities
+from security_value_store import SecurityValueStore, LedgerStoreError
+from security_value import LedgerError
+from security_advisories import AdvisoryStore
+from security_learning import assess, BUCKET_SECONDS
 
 
 def bad_request(detail: str, errors: list[str] | None = None, status: int = 400) -> JSONResponse:
@@ -562,6 +571,180 @@ def routes(ctx: AppContext) -> list[Route]:
             limit = 100
         return ok({"events": ctx.audit.recent(limit), "stats": ctx.audit.stats()})
 
+    # ---------------------------------------------------------------- security controls
+    # Routes: GET /security/controls  POST /security/pause  POST /security/resume/{id}
+    # Reason text is kept only in the controls DB; audit records contain no free text.
+    _controls: SecurityControls = ctx.controls  # type: ignore[assignment]
+
+    async def security_learning(request: Request) -> Response:
+        settings = ctx.config.data["maintenance"]
+        enabled = settings["security_learning_enabled"]
+        if not enabled:
+            return ok({"enabled": False, "state": "disabled", "automatic_enforcement": False})
+        current = int(time.time() // BUCKET_SECONDS) - 1
+        freeze = settings["security_learning_freeze"]
+        windows = ctx.audit.security_windows(end_bucket=min(current, freeze - 1) if freeze else current)
+        if freeze:
+            observed = ctx.audit.security_windows(end_bucket=current, count=1)
+            if current in observed:
+                windows[current] = observed[current]
+        result = assess(windows, current, start=settings["security_learning_since"], freeze=freeze)
+        return ok({**result, "enabled": True, "frozen": bool(freeze)})
+
+    async def security_action(request: Request) -> Response:
+        action = (await read_json(request)).get("action")
+        bucket = int(time.time() // BUCKET_SECONDS)
+        changes = {
+            "enable": {"security_learning_enabled": True, "security_learning_since": bucket, "security_learning_freeze": 0},
+            "disable": {"security_learning_enabled": False},
+            "freeze": {"security_learning_freeze": bucket},
+            "unfreeze": {"security_learning_freeze": 0},
+            "reset": {"security_learning_since": bucket, "security_learning_freeze": 0},
+        }
+        if not isinstance(action, str) or action not in changes:
+            return bad_request("unknown learning action")
+        ctx.config.save({"maintenance": changes[action]})
+        ctx.audit.record("security_learning.change", "ok", detail={"action": action})
+        return await security_learning(request)
+
+    async def security_advisories(request: Request) -> Response:
+        store = AdvisoryStore(ctx.cfg_dir)
+        summary = store.summary()
+        return ok({"coverage": "unknown", "mode": "manual offline import",
+                   "authenticated_source": False, "auto_refresh": False,
+                   "advisory_count": summary["advisory_count"], "staleness": summary["staleness"]})
+
+    async def security_resources(request: Request) -> Response:
+        settings = ctx.config.data["maintenance"]
+        disk = assess_disk_from_config(ctx.cfg_dir, settings)
+        return ok({"admission_enabled": settings.get("resource_admission_enabled", True),
+                   "limits": capabilities(ctx.config.data), "disk": disk.as_dict(),
+                   "os_enforcement": "unknown"})
+
+    value_store: SecurityValueStore | None = None
+
+    def get_value_store() -> SecurityValueStore:
+        nonlocal value_store
+        if value_store is None:
+            value_store = SecurityValueStore(ctx.cfg_dir)
+        return value_store
+
+    def display_number(value: Any) -> float | None:
+        if value is None:
+            return None
+        try:
+            number = float(value)
+        except (ValueError, TypeError, OverflowError):
+            return None
+        return number if math.isfinite(number) else None
+
+    async def security_value(request: Request) -> Response:
+        try:
+            summary = await asyncio.to_thread(get_value_store().summary)
+        except (LedgerError, LedgerStoreError, ValueError):
+            return ok({"comparison_ready": False, "gaps": ["Imported records cannot be reconciled."]})
+        activity = ctx.audit.stats()
+        summary["observed_audit_records"] = activity["total"]
+        summary["activity_window_seconds"] = activity["window_seconds"]
+        # Imported claims alone cannot certify the benchmark design or quality.
+        summary["comparison_ready"] = False
+        summary["display_arms"] = [
+            {"arm": name, "currency": summary.get("currency"),
+             "accepted_jobs": arm.get("accepted_jobs"),
+             "direct_cost": display_number(arm.get("incremental_spend")),
+             "cost_per_success": display_number(arm.get("direct_cost_per_success")),
+             "active_minutes": display_number(arm.get("active_minutes")),
+             "elapsed_minutes": None if arm.get("elapsed_seconds") is None else arm["elapsed_seconds"] / 60,
+             "api_equivalent": display_number(arm.get("api_equivalent")),
+             "confidence": "operator import" if arm.get("attempts") else "unknown"}
+            for name, arm in summary.get("arms", {}).items()
+        ]
+        return ok(summary)
+
+    async def security_value_import(request: Request) -> Response:
+        raw = bytearray()
+        async for chunk in request.stream():
+            if len(raw) + len(chunk) > 512 * 1024:
+                return bad_request("usage import exceeds 512 KiB", status=413)
+            raw.extend(chunk)
+        try:
+            body = json.loads(raw)
+            if not isinstance(body, dict) or not isinstance(body.get("records"), list):
+                return bad_request("records array required")
+            result = await asyncio.to_thread(get_value_store().import_batch, body["records"])
+        except (ValueError, TypeError, RecursionError, LedgerStoreError, LedgerError):
+            return bad_request("usage import rejected")
+        status = 200 if result.ok else 400
+        counts = {"accepted": result.ok, "inserted": result.inserted,
+                  "skipped": result.skipped, "rejected": result.rejected}
+        ctx.audit.record("security_value.import", "ok" if result.ok else "denied", detail=counts)
+        return ok(counts, status=status)
+
+    async def security_events(request: Request) -> Response:
+        return ok(project_events(ctx))
+
+    async def controls_list(request: Request) -> Response:
+        all_flag = request.query_params.get("all", "").lower() in {"1", "true", "yes"}
+        return ok({"controls": _controls.list_controls(include_inactive=all_flag)})
+
+    async def controls_pause(request: Request) -> Response:
+        body = await read_json(request)
+        scope = str(body.get("scope") or "")
+        ref = "*" if scope == "gateway" else str(body.get("ref") or "")
+        reason = str(body.get("reason") or "")
+        expires_at: float | None = None
+        raw_exp = body.get("expires_at")
+        if raw_exp is not None:
+            try:
+                expires_at = float(raw_exp)
+            except (TypeError, ValueError):
+                return bad_request("expires_at must be a numeric Unix timestamp")
+        session = request.state.admin_session if hasattr(request.state, "admin_session") else None
+        created_by = session.get("ip", "admin") if session else "admin"
+        try:
+            cid = _controls.pause(scope, ref, reason, expires_at=expires_at, created_by=created_by)
+        except ValueError as exc:
+            return bad_request(str(exc))
+        # Audit: scope + control_id only; reason stays in the controls store.
+        ctx.audit.record("security_control.pause", "ok", target=ref,
+                         detail={"control_id": cid, "scope": scope})
+        ctrl = _controls.get(cid)
+        return ok(ctrl.as_dict() if ctrl else {"control_id": cid}, status=201)
+
+    async def controls_get(request: Request) -> Response:
+        ctrl = _controls.get(request.path_params["control_id"])
+        if ctrl is None:
+            return bad_request("control not found", status=404)
+        return ok(ctrl.as_dict())
+
+    async def controls_resume(request: Request) -> Response:
+        control_id = request.path_params.get("control_id")
+        if control_id is None:
+            control_id = (await read_json(request)).get("control_id")
+        if not isinstance(control_id, str) or not control_id:
+            return bad_request("control_id is required")
+        lifted = _controls.resume(control_id)
+        if not lifted:
+            return bad_request("control not found or already lifted", status=404)
+        ctx.audit.record("security_control.resume", "ok", target=control_id)
+        ctrl = _controls.get(control_id)
+        return ok(ctrl.as_dict() if ctrl else {"control_id": control_id, "resumed": True})
+
+    async def controls_references(request: Request) -> Response:
+        """List pausable references (OAuth grant families, API token IDs) — no secrets."""
+        grants = [
+            {"scope": "grant", "ref": g["family_id"], "client_id": g["client_id"],
+             "scope_value": g["scope"], "expires_at": g["expires_at"]}
+            for g in ctx.auth.active_grants()
+        ]
+        api_tokens = [
+            {"scope": "api_token", "ref": t["id"], "name": t["name"],
+             "scope_value": t["scope"], "expires_at": t["expires_at"]}
+            for t in ctx.auth.list_api_tokens()
+            if not t["revoked_at"] and (t["expires_at"] is None or t["expires_at"] > time.time())
+        ]
+        return ok({"references": grants + api_tokens})
+
     return [
         Route("/api/admin/overview", overview, methods=["GET"]),
         Route("/api/admin/identity", identity_view, methods=["GET"]),
@@ -599,4 +782,17 @@ def routes(ctx: AppContext) -> list[Route]:
         Route("/api/admin/jobs/{job_id}/stop", job_stop, methods=["POST"]),
         Route("/api/admin/terminals/{terminal_id}/close", terminal_close, methods=["POST"]),
         Route("/api/admin/audit", audit, methods=["GET"]),
+        Route("/api/admin/security/events", security_events, methods=["GET"]),
+        Route("/api/admin/security/resources", security_resources, methods=["GET"]),
+        Route("/api/admin/security/advisories", security_advisories, methods=["GET"]),
+        Route("/api/admin/security/learning", security_learning, methods=["GET"]),
+        Route("/api/admin/security/learning", security_action, methods=["POST"]),
+        Route("/api/admin/security/value", security_value, methods=["GET"]),
+        Route("/api/admin/security/value/import", security_value_import, methods=["POST"]),
+        Route("/api/admin/security/controls", controls_list, methods=["GET"]),
+        Route("/api/admin/security/controls/{control_id}", controls_get, methods=["GET"]),
+        Route("/api/admin/security/pause", controls_pause, methods=["POST"]),
+        Route("/api/admin/security/resume", controls_resume, methods=["POST"]),
+        Route("/api/admin/security/resume/{control_id}", controls_resume, methods=["POST"]),
+        Route("/api/admin/security/references", controls_references, methods=["GET"]),
     ]

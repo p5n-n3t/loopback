@@ -166,6 +166,10 @@ class DiscoveryService:
 
     # ------------------------------------------------------------------ collection
     def _collect(self, target: str) -> dict[str, Any]:
+        from target_exclusions import ssh_exclusion
+
+        if ssh_exclusion(self.ctx, target):
+            return self._excluded_host(target)
         previous = self.hosts.get(target)
         try:
             raw = self.ctx.workers.call(target, {"action": "discover"}, timeout=20)
@@ -181,18 +185,26 @@ class DiscoveryService:
                     "routes": (stale or {}).get("routes", []), "listeners": (stale or {}).get("listeners", []),
                     "bindings": (stale or {}).get("bindings", []), "partial": True, "last_known": bool(stale)}
 
+    @staticmethod
+    def _excluded_host(target: str) -> dict[str, Any]:
+        return {"target": target, "status": "excluded", "error": "Excluded by discovery policy; never contacted",
+                "routes": [], "listeners": [], "bindings": [], "partial": False}
+
     def refresh(self) -> dict[str, Any]:
         self.cloudflare.config = self.ctx.config.data
         self.provider_catalog = self.cloudflare.refresh()
         excluded = set(self.excluded_targets())
-        targets = [t for t in self.targets() if t not in excluded]
+        from target_exclusions import ssh_exclusion
+
+        known = self.targets()
+        blocked = {t for t in known if ssh_exclusion(self.ctx, t)}
+        targets = [t for t in known if t not in excluded and t not in blocked]
         results: dict[str, dict[str, Any]] = {}
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, max(1, len(targets)))) as pool:
             for host in pool.map(self._collect, targets):
                 results[host["target"]] = host
-        for name in sorted(excluded):
-            results[name] = {"target": name, "status": "excluded", "error": "Excluded by discovery policy; never contacted",
-                             "routes": [], "listeners": [], "bindings": [], "partial": False}
+        for name in sorted(excluded | blocked):
+            results[name] = self._excluded_host(name)
         from route_correlation import correlate
         mappings = ((self.ctx.config.data.get("discovery") or {}).get("cloudflare") or {}).get("host_mappings") or {}
         self.provider_catalog = correlate(self.provider_catalog, list(results.values()), mappings)
@@ -209,7 +221,10 @@ class DiscoveryService:
             generated_at = self.generated_at
         if snapshot is None:
             return self.refresh()
-        hosts = [snapshot[k] for k in sorted(snapshot, key=lambda k: (k != "local", k))]
+        from target_exclusions import ssh_exclusion
+
+        hosts = [self._excluded_host(k) if ssh_exclusion(self.ctx, k) else snapshot[k]
+                 for k in sorted(snapshot, key=lambda k: (k != "local", k))]
         return {"generated_at": generated_at, "cache_seconds": self.cache_seconds, "hosts": hosts,
                 "cloudflare_catalog": copy.deepcopy(self.provider_catalog),
                 "excluded_targets": self.excluded_targets(),
@@ -225,7 +240,11 @@ class DiscoveryService:
         with self._lock:
             hosts = copy.deepcopy(self.hosts)
             generated_at = self.generated_at
-        return {"generated_at": generated_at, "cloudflare_catalog": copy.deepcopy(self.provider_catalog), "hosts": [hosts[k] for k in sorted(hosts, key=lambda k: (k != "local", k))]}
+        from target_exclusions import ssh_exclusion
+
+        visible = [self._excluded_host(k) if ssh_exclusion(self.ctx, k) else hosts[k]
+                   for k in sorted(hosts, key=lambda k: (k != "local", k))]
+        return {"generated_at": generated_at, "cloudflare_catalog": copy.deepcopy(self.provider_catalog), "hosts": visible}
 
 
 def routes(ctx: Any) -> list[Route]:

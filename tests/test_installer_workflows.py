@@ -14,10 +14,47 @@ from unittest import mock
 from helpers import RUNTIME  # noqa: F401
 import cli
 from bootstrap import build_context
-from install_discovery import inventory
+from install_discovery import inventory, verify_cloudflare_config
 
 
 class InventoryTests(unittest.TestCase):
+    def test_logged_out_tailscale_keeps_enrollment_state_on_nonzero_exit(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("install_discovery.shutil.which", return_value="/bin/available"), \
+                mock.patch("install_discovery.subprocess.run", return_value=subprocess.CompletedProcess(
+                    [], 1, '{"BackendState":"NeedsLogin","AuthURL":"secret"}')):
+            result = inventory(Path(tmp))
+        self.assertEqual(result["tailscale"]["state"], "NeedsLogin")
+        self.assertEqual(result["tailscale"]["routes"], "unavailable")
+        self.assertNotIn("secret", json.dumps(result))
+
+    def test_yaml_import_checks_dashboard_and_discovery_routes_without_logging_content(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch("install_discovery.find_cloudflared", return_value="/bin/cloudflared"):
+            root = Path(home)
+            path = root / ".cloudflared" / "config.yml"
+            path.parent.mkdir()
+            path.write_text("secret-test-value")
+            with mock.patch("install_discovery.shutil.which", return_value=None):
+                result = inventory(root)
+            self.assertEqual(result["cloudflare_configs"], [str(path)])
+            self.assertNotIn("secret-test-value", json.dumps(result))
+            paths = []
+            def command(argv, **kwargs):
+                self.assertEqual(argv[:5], ["/bin/cloudflared", "tunnel", "--config", str(path), "ingress"])
+                if argv[-1] == "validate":
+                    return subprocess.CompletedProcess(argv, 0, "OK")
+                paths.append(argv[-1])
+                return subprocess.CompletedProcess(argv, 0, "Matched rule #0\n\tservice: http://127.0.0.1:2026\n")
+            with mock.patch("install_discovery.subprocess.run", side_effect=command):
+                verify_cloudflare_config(path, "node.example.com", 2026)
+            for route in ("/admin", "/mcp", "/oauth/authorize", "/.well-known/oauth-protected-resource/mcp"):
+                self.assertIn("https://node.example.com" + route, paths)
+            with mock.patch("install_discovery.subprocess.run", return_value=subprocess.CompletedProcess(
+                    [], 0, "service: http://127.0.0.1:9000\nsecret-test-value")):
+                with self.assertRaisesRegex(ValueError, "/admin") as failure:
+                    verify_cloudflare_config(path, "node.example.com", 2026)
+                self.assertNotIn("secret-test-value", str(failure.exception))
+            self.assertEqual(path.read_text(), "secret-test-value")
+
     def test_inventory_reads_aliases_without_connecting_or_copying_options(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
@@ -105,6 +142,52 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn('Generated dashboard account', output)
         self.assertEqual(self.ctx.auth.verify_admin_credential('existing-test-password'), 'password')
 
+    def test_interactive_both_imports_yaml_and_requires_separate_consent(self):
+        args = cli.build_parser().parse_args(["install"])
+        found = {"cloudflare_configs": ["/tmp/fixture.yaml"], "tailscale": {"state": "NeedsLogin"}}
+        answers = ["4", "2", "demo.example.org", "1", "", "2", "n", "y", "y", "y", "y", "n"]
+        with mock.patch.object(cli.sys.stdin, "isatty", return_value=True), \
+                mock.patch("builtins.input", side_effect=answers) as question, \
+                mock.patch("optional_tools.find_browser", return_value=None), \
+                mock.patch("optional_tools.browser_platform", return_value="linux-arm64-gnu"), \
+                mock.patch.object(cli.sys, "platform", "linux"), mock.patch("cli.shutil.which", return_value="/bin/fake"), \
+                mock.patch.dict(os.environ, {"LOOPBACK_INSTALL_YES": "0"}), contextlib.redirect_stdout(io.StringIO()):
+            cli.ask_install_questions(args, found)
+        self.assertEqual(args.cloudflare_config, "/tmp/fixture.yaml")
+        self.assertEqual(args.tailscale_mode, "serve")
+        self.assertTrue(args.tailscale_login and args.tailscale_sudo and args.enable_linger)
+        self.assertTrue(args.install_agent_browser)
+        self.assertFalse(args.install_browser_engine)
+        self.assertEqual(question.call_count, len(answers))
+
+    def test_deferred_tunnel_never_advertises_an_unconfigured_host(self):
+        with mock.patch.object(cli, "http", side_effect=AssertionError("should not probe")):
+            rc, text = self.install(["--ingress", "cloudflare", "--host", "deferred.example.org"])
+        self.assertEqual(rc, 0)
+        self.assertNotIn("https://deferred.example.org/mcp", text)
+        self.assertNotIn("deferred.example.org", self.ctx.config.public_authorities())
+        readiness = json.loads((self.root / "install-report.json").read_text())["readiness"]
+        self.assertEqual(readiness, {"local": "PASS", "ingress_and_discovery": {"cloudflare": "UNKNOWN"},
+                                     "client_authorization": "UNKNOWN"})
+
+    def test_linger_requires_explicit_consent_and_verification(self):
+        from service import ServiceManager
+        svc = ServiceManager(self.ctx.identity, self.root, 2026)
+        with mock.patch.object(svc, "linger_status", side_effect=["disabled", "disabled", "enabled"]), \
+                mock.patch("service.shutil.which", return_value="/bin/sudo"), \
+                mock.patch("service.subprocess.run") as command, mock.patch.object(cli.sys.stdin, "isatty", return_value=True):
+            self.assertEqual(svc.enable_linger(), "disabled")
+            self.assertEqual(svc.enable_linger(), "enabled")
+            command.assert_called_once_with(["sudo", "loginctl", "enable-linger", svc.username], timeout=120, check=False)
+        svc.install_unit = mock.Mock(return_value={"ok": True, "manager": "systemd-user", "linger": "disabled"})
+        args = cli.build_parser().parse_args(["install", "--yes"])
+        report = cli.Report("install", quiet=True)
+        with mock.patch.object(svc, "enable_linger") as elevate, mock.patch.object(svc, "detect", return_value="systemd-user"), \
+                mock.patch("cli.service_manager", return_value=svc):
+            cli.start_gateway(self.root, self.ctx.identity, 2026, args, report)
+            elevate.assert_not_called()
+        self.assertIsNone(report.data["steps"][-1]["ok"])
+
     def test_settings_file_validated_and_saved(self):
         settings = self.root / 'settings.json'
         settings.write_text('{"display_name":"Test machine","discovery":{"excluded_targets":["ora2","ora4"]}}')
@@ -153,6 +236,52 @@ class InstallerTests(unittest.TestCase):
         with contextlib.redirect_stdout(out):
             self.assertEqual(cli.main(['help']), 0)
         self.assertIn('Loopback MCP control plane', out.getvalue())
+
+
+
+class PublicOAuthReadinessTests(unittest.TestCase):
+    host = "loopback.example.com"
+
+    def responses(self, route, *, missing=None, wrong_issuer=False):
+        base = "https://" + self.host
+        if route == missing:
+            return 404, {}, b"not found"
+        if route == "/mcp":
+            return 401, {"WWW-Authenticate": f'Bearer resource_metadata="{base}/.well-known/oauth-protected-resource/mcp"'}, b""
+        if route.startswith("/.well-known/oauth-protected-resource"):
+            data = {"resource": base + "/mcp", "authorization_servers": [base]}
+        else:
+            data = {"issuer": "http://127.0.0.1:2026" if wrong_issuer else base,
+                    "authorization_endpoint": base + "/oauth/authorize",
+                    "token_endpoint": base + "/oauth/token",
+                    "revocation_endpoint": base + "/oauth/revoke"}
+        return 200, {}, json.dumps(data).encode()
+
+    def run_checks(self, **options):
+        base = "https://" + self.host
+        def request(url, **kwargs):
+            self.assertTrue(url.startswith(base + "/"))
+            self.assertFalse(kwargs["follow"])
+            self.assertNotIn("headers", kwargs)
+            return self.responses(url[len(base):], **options)
+        with mock.patch.object(cli, "http", side_effect=request):
+            return cli.public_oauth_checks(self.host)
+
+    def test_public_discovery_complete(self):
+        results = self.run_checks()
+        self.assertEqual(len(results), 5)
+        self.assertTrue(all(item["ok"] for item in results))
+
+    def test_mcp_reachable_but_discovery_blocked(self):
+        missing = "/.well-known/oauth-protected-resource/mcp"
+        results = self.run_checks(missing=missing)
+        self.assertTrue(results[0]["ok"])
+        self.assertEqual([item["route"] for item in results if not item["ok"]], [missing])
+
+    def test_wrong_public_issuer_is_not_healthy(self):
+        results = self.run_checks(wrong_issuer=True)
+        self.assertEqual([item["route"] for item in results if not item["ok"]],
+                         ["/.well-known/oauth-authorization-server", "/.well-known/openid-configuration"])
 
 
 if __name__ == '__main__':

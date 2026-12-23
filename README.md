@@ -16,6 +16,8 @@ Give an MCP client scoped access to files, shell commands, jobs, terminals, and 
 
 [Install](#install) · [Connect a client](#connect-a-client) · [Supported platforms](#supported-platforms) · [Documentation](docs/README.md) · [Download the release](https://github.com/p5n-n3t/loopback/releases/latest)
 
+The [integration architecture](docs/INTEGRATION-ARCHITECTURE.md) explains machine identity, measured traffic and authorized routing. The [operations guide](docs/INTEGRATED-OPERATIONS.md) covers setup, recovery and rollback. See [dashboard acceptance](docs/reports/UI-ACCEPTANCE.md) and [Oracle ARM acceptance](docs/reports/ORACLE-ARM-INSTALL-REPORT.md) for verification evidence and remaining limits. The [acceptance matrix](docs/reports/ACCEPTANCE-MATRIX.md), [reuse decisions](docs/REUSE-DECISIONS.md) and [benchmarks](docs/reports/INTEGRATION-BENCHMARKS.md) summarize coverage and trade-offs.
+
 ## What you can do
 
 | Use case | Loopback gives you |

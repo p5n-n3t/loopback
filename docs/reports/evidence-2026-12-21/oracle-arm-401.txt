@@ -1,0 +1,76 @@
+Final interactive installation
+Answered ingress
+Answered private_connectivity
+Answered hostname
+Answered cf_import
+Answered cf_path
+Answered tailscale_mode
+Answered sudo_serve
+Answered linger
+Responded to guest sudo authentication
+Installer exit 0 matched ['cf_import', 'cf_path', 'hostname', 'ingress', 'linger', 'private_connectivity', 'sudo_serve', 'tailscale_mode']
+
+Guest reboot
+Guest boot identity changed
+PASS: systemd enabled
+PASS: systemd active
+PASS: linger enabled
+PASS: local gateway health
+PASS: guest boot changed
+PASS: Tailscale running
+
+Interactive lifecycle
+PASS: initial version, health, service, linger, credentials
+PASS: interactive upgrade completed
+PASS: post-upgrade checks
+PASS: interactive rollback completed
+PASS: credentials and policy preserved
+PASS: lifecycle checks
+
+After rollback and connector recovery
+PASS: stopped the scoped lab connector
+PASS: new connector and public health recovered
+CONNECTOR_RECOVERY_EXIT=0
+[PASS] healthz
+[PASS] login page provider and hostname
+[PASS] dashboard sign-in
+[PASS] dashboard session endpoint identity
+[PASS] dashboard logout
+[PASS] dashboard session revoked
+[PASS] MCP unauthorized 401
+[PASS] DCR 201
+[PASS] authorize page
+[PASS] consent 302
+[PASS] exact callback
+[PASS] auth code received
+[PASS] token exchange
+[PASS] authenticated MCP initialize
+[PASS] MCP tools/list scoped
+[PASS] MCP machine_info
+[PASS] token refresh
+[PASS] token family revoke
+[PASS] revoked access rejected
+Summary: 19 PASS  0 FAIL  0 UNKNOWN
+CLOUDFLARE_SMOKE_EXIT=0
+[PASS] healthz
+[PASS] login page provider and hostname
+[PASS] dashboard sign-in
+[PASS] dashboard session endpoint identity
+[PASS] dashboard logout
+[PASS] dashboard session revoked
+[PASS] MCP unauthorized 401
+[PASS] DCR 201
+[PASS] authorize page
+[PASS] consent 302
+[PASS] exact callback
+[PASS] auth code received
+[PASS] token exchange
+[PASS] authenticated MCP initialize
+[PASS] MCP tools/list scoped
+[PASS] MCP machine_info
+[PASS] token refresh
+[PASS] token family revoke
+[PASS] revoked access rejected
+Summary: 19 PASS  0 FAIL  0 UNKNOWN
+TAILSCALE_SMOKE_EXIT=0
+POST_LIFECYCLE_INGRESS_EXIT=0

@@ -150,7 +150,7 @@ probe is older than `stale_after_seconds`.
 | POST | `/api/admin/diagnostics/bundle` | Creates redacted zip under `diagnostics/`, returns `{path, size, redactions}` |
 | GET | `/api/admin/backups` | list of backups `{name, created_at, size}` |
 | POST | `/api/admin/backups` | create backup |
-| POST | `/api/admin/backups/{name}/restore` | restore (requires `{"confirm": true}`) |
+| POST | `/api/admin/backups/{name}/restore` | live settings and policy restore (requires `{"confirm": true}`) |
 | GET | `/api/admin/updates` | `{current, latest, channel, checked_at, notes_url, available}` |
 | POST | `/api/admin/updates/check` | force a check |
 | GET | `/api/admin/alerts` | current alerts list |

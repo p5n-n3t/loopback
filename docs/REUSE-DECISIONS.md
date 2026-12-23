@@ -1,0 +1,15 @@
+# Reuse decisions
+
+The December 2026 review started with the December 20 handoff research and checked upstream project pages and references. The table records the examined upstream revisions where a Git revision was relevant. The revisions identify the review points and do not add runtime dependencies.
+
+| Project | Review point | Decision |
+| --- | --- | --- |
+| [Tailscale Topography](https://github.com/ahmdngi/tailscale-topography) | MIT, `405fedf5ea769198ebf0bdca4b717b36d2176b70` | Its local status collection and peer display informed the existing scanner and SVG graph. Loopback uses its own bounded sampler and interface. A second Node server would duplicate the gateway. |
+| [TSFlow](https://github.com/rajsinghtech/tsflow) | MIT, `0edf530bd995fdd43568a0af162617590ad0b9c3` | Its flow-oriented interface is useful reference material. TSFlow uses Tailscale Network Flow Logs and associated account access. Loopback's local counters cannot establish remote-to-remote flow. No flow-log subscription or service is required. |
+| [Tailscale CLI](https://tailscale.com/docs/reference/tailscale-cli) and [connection types](https://tailscale.com/docs/reference/connection-types) | Installed CLI status output checked on the ARM guest | Use local JSON inventory and observed counters. Treat missing, reset and stale values as unknown. The [ARM report](reports/ORACLE-ARM-INSTALL-REPORT.md) records the live result. |
+| [Cytoscape.js](https://github.com/cytoscape/cytoscape.js), [ELK.js](https://github.com/kieler/elkjs), [uPlot](https://github.com/leeoniya/uPlot) | Upstream project descriptions reviewed | Keep the existing SVG layout and charts. The current renderer meets the measured layout needs and stays inside the dashboard size budget. Additional graph or chart packages would add build and maintenance costs. Revisit if layout requirements change. |
+| [agent-browser](https://github.com/vercel-labs/agent-browser) | Apache-2.0, version 0.45.1, tag `d0f06133e8e30f699c6ac7d435e4dd04c899beea` | Reuse the optional native CLI through the existing browser adapter. The installer checks platform-specific npm archive integrity in `runtime/optional_tools.py`. Installation requires consent. Browser engine installation is a separate choice. |
+| [Playwright](https://github.com/microsoft/playwright) | Test-only browser harness | Use real browser interaction in a disposable context and keep Playwright outside the gateway runtime. See [dashboard acceptance](reports/UI-ACCEPTANCE.md). |
+| [OpenSSH](https://www.openssh.com/) | System client and host-key verification | Keep the system SSH client and strict host-key checks. Route discovery is local until an operator selects a target for probing. |
+
+No upstream application source was vendored for the graph or scanner. Optional tools remain owned by their upstream distributors. Before copying code in a future change, review the specific license, attribution, dependencies and security at the chosen revision. Recheck upstream pin integrity for each supported platform.

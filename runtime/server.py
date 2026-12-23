@@ -25,6 +25,7 @@ import socket
 import subprocess
 import sys
 import time
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
@@ -46,7 +47,10 @@ from starlette.routing import Mount, Route
 import admin_api
 import auth_http
 from auth import Principal
+from bounded_output import run_bounded
 from bootstrap import build_context
+from security_controls import ControlDenied, SecurityControls
+from security_limits import admit
 from browser import BrowserAdapter
 from desktop import DesktopAdapter
 from documents import DocumentTools
@@ -74,6 +78,9 @@ STARTED_AT = CTX.started_at
 WINDOWS = sys.platform.startswith("win")
 CTX.traces = TraceStore(CFG)
 TRACES = CTX.traces
+CTX.controls = SecurityControls(CFG)
+CONTROLS = CTX.controls
+_RESOURCE_ADMISSION_LOCK = threading.RLock()
 MCP_TRACE = contextvars.ContextVar("mcp_trace", default=None)
 
 
@@ -94,7 +101,10 @@ def _trace_return(tool, result):
     if tool == "execute" and isinstance(result, dict):
         code = result.get("returncode")
         stage = "timed_out" if result.get("timed_out") else "completed" if code == 0 else "nonzero_exit" if isinstance(code, int) else "handler_completed"
-        _trace_stage(stage, returncode=code, duration_ms=result.get("duration_ms", 0))
+        detail = {"returncode": code, "duration_ms": result.get("duration_ms", 0)}
+        if stage == "nonzero_exit" and result.get("sandbox") == "landlock" and "no new privileges" in str(result.get("stderr") or "").lower():
+            detail["error_type"] = "command_reported_no_new_privileges"
+        _trace_stage(stage, **detail)
     else:
         _trace_stage("handler_completed")
 
@@ -537,19 +547,39 @@ def execute(command: str, cwd: str | None = None, timeout: int | None = None, ap
     limit = max(1, min(int(timeout or default_timeout()), 3600))
     started = time.time()
     argv, preexec, env = sandbox_wrap(shell_argv(shell_path(), command), workdir)
-    kwargs: dict[str, Any] = {} if WINDOWS else {"preexec_fn": preexec, "start_new_session": True}
-    try:
-        proc = subprocess.run(argv, cwd=workdir, text=True, capture_output=True, timeout=limit, env=env, **kwargs)
-        stdout, out_trunc = clip(proc.stdout)
-        stderr, err_trunc = clip(proc.stderr)
-        return {"command": command, "cwd": workdir, "returncode": proc.returncode, "stdout": stdout, "stderr": stderr,
-                "truncated": out_trunc or err_trunc, "duration_ms": int((time.time() - started) * 1000),
-                "target": "local", "sandbox": CTX.sandbox.backend.name, "enforced": CTX.sandbox.enforced()}
-    except subprocess.TimeoutExpired as exc:
-        out = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
-        err = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", "replace")
-        return {"command": command, "cwd": workdir, "returncode": None, "stdout": clip(out)[0], "stderr": clip(err)[0],
-                "timed_out": True, "duration_ms": int((time.time() - started) * 1000), "target": "local"}
+    result = run_bounded(
+        argv,
+        cwd=workdir,
+        env=env,
+        timeout=limit,
+        limit=max_output(),
+        preexec_fn=preexec,
+        start_new_session=not WINDOWS,
+    )
+    if result.timed_out:
+        return {"command": command, "cwd": workdir, "returncode": None,
+                "stdout": result.stdout, "stderr": result.stderr,
+                "timed_out": True, "duration_ms": int((time.time() - started) * 1000),
+                "target": "local"}
+    return {"command": command, "cwd": workdir, "returncode": result.returncode,
+            "stdout": result.stdout, "stderr": result.stderr,
+            "truncated": result.stdout_truncated or result.stderr_truncated,
+            "duration_ms": int((time.time() - started) * 1000),
+            "target": "local", "sandbox": CTX.sandbox.backend.name, "enforced": CTX.sandbox.enforced()}
+
+
+def _check_resource_admission(kind: str, workdir: str) -> None:
+    settings = CTX.config.data
+    if not settings["maintenance"].get("resource_admission_enabled", True):
+        return
+    # The managers already enforce per-owner limits. Avoid exposing owner IDs.
+    result = admit(kind, None, config_data=settings, jobs=JOBS if kind == "job" else None,
+                   terminals=TERMINALS if kind == "terminal" else None,
+                   disk_path=CTX.cfg_dir if hasattr(os, "statvfs") else None)
+    if result.allowed and hasattr(os, "statvfs"):
+        result = admit(kind, None, config_data=settings, disk_path=workdir)
+    if not result.allowed:
+        raise QuotaExceeded(result.reason)
 
 
 @mcp.tool(title="Start background job", annotations=CREATE)
@@ -558,7 +588,9 @@ def job_start(command: str, cwd: str | None = None, approval_id: str | None = No
     """Start a long-running local command in its own process group and return a job id; read output with job_output."""
     workdir = _secure_cwd(cwd)
     POLICY.check_command(command, approval_id=approval_id, cwd=workdir, principal_key=_owner_key(), principal=_principal_name())
-    return JOBS.start(command, workdir, principal=_principal_name(), owner=_owner_key())
+    with _RESOURCE_ADMISSION_LOCK:
+        _check_resource_admission("job", workdir)
+        return JOBS.start(command, workdir, principal=_principal_name(), owner=_owner_key())
 
 
 @mcp.tool(title="List background jobs", annotations=READ)
@@ -597,7 +629,10 @@ def terminal_start(cwd: str | None = None, rows: int = 30, cols: int = 120) -> d
     ok, reason = POLICY.shell_enabled("local")
     if not ok:
         raise PolicyError(reason or "terminal access is disabled by policy")
-    return TERMINALS.start(_secure_cwd(cwd), rows=rows, cols=cols, principal=_principal_name(), owner=_owner_key())
+    workdir = _secure_cwd(cwd)
+    with _RESOURCE_ADMISSION_LOCK:
+        _check_resource_admission("terminal", workdir)
+        return TERMINALS.start(workdir, rows=rows, cols=cols, principal=_principal_name(), owner=_owner_key())
 
 
 @mcp.tool(title="Write terminal input", annotations=MUTATE)
@@ -705,6 +740,15 @@ def process_kill(pid: int, signal_name: str = "TERM", tree: bool = False) -> dic
 
 
 # ------------------------------------------------------------------ fleet
+@mcp.tool(title="Recommend an authorized execution route", annotations=READ)
+@meta("loopback:fleet", "fleet", target="remote")
+def route_recommend(machine_id: str, command: str, cwd: str | None = None, route_id: str | None = None) -> dict[str, Any]:
+    """Rank registered routes for the given machine and command. Dispatch separately using the selected exact tool and target."""
+    from route_selection import recommend_routes
+
+    return recommend_routes(CTX, machine_id, command, cwd, route_id)
+
+
 @mcp.tool(title="List Loopback nodes", annotations=READ)
 @meta("loopback:fleet", "fleet", target="remote")
 def node_list() -> list[dict[str, Any]]:
@@ -716,14 +760,34 @@ def node_list() -> list[dict[str, Any]]:
 
 @mcp.tool(title="Call tool on Loopback node", annotations=MUTATE)
 @meta("loopback:fleet", "fleet", target="remote", network=True, approval="policy")
-async def node_call(node: str, tool: str, arguments: dict[str, Any] | None = None, timeout: int | None = None) -> dict[str, Any]:
+async def node_call(node: str, tool: str, arguments: dict[str, Any] | None = None, timeout: int | None = None,
+                    gateway_approval_id: str | None = None) -> dict[str, Any]:
     """Invoke an MCP tool on a registered remote Loopback node. The node enforces its own policy."""
     POLICY.check_fleet()
+    POLICY.check_tool("node_call")
     if node == "local":
         raise ValueError("node_call is for remote nodes; call local tools directly")
     info, token = FLEET.get(node)
+    from route_selection import node_exclusion
+
+    if node_exclusion(CTX, node, info):
+        raise PolicyError("node excluded by current discovery policy")
     if not info.get("enabled", True):
         raise PolicyError("node is disabled")
+    if tool in {"execute", "job_start"}:
+        from machine_identity import route_binding
+
+        POLICY.check_tool("node_execute")
+        values = arguments or {}
+        command = values.get("command")
+        if not isinstance(command, str) or not command.strip():
+            raise ValueError("command is required")
+        cwd = values.get("cwd")
+        if cwd:
+            POLICY.check_path(cwd, target=node)
+        # Approval from this gateway is distinct from any remote approval.
+        POLICY.check_command(command, approval_id=gateway_approval_id, target=node, cwd=cwd,
+                             principal_key=_owner_key() + ":" + route_binding("node", info), principal=_principal_name())
     headers = {"Authorization": f"Bearer {token}"} if token else {}
     limit = max(5, min(int(timeout or default_timeout()), 3600))
     async with httpx.AsyncClient(headers=headers, timeout=limit) as client:
@@ -745,14 +809,15 @@ async def node_read_file(node: str, path: str, start_line: int = 1, max_lines: i
 
 @mcp.tool(title="Execute command on Loopback node", annotations=MUTATE)
 @meta("loopback:fleet", "fleet", target="remote", network=True, approval="policy")
-async def node_execute(node: str, command: str, cwd: str | None = None, timeout: int | None = None, approval_id: str | None = None) -> dict[str, Any]:
-    """Run a command on a registered remote Loopback node using that node's own shell policy and sandbox."""
+async def node_execute(node: str, command: str, cwd: str | None = None, timeout: int | None = None,
+                       approval_id: str | None = None, gateway_approval_id: str | None = None) -> dict[str, Any]:
+    """Run once after gateway and remote policy checks. approval_id is for the remote node only."""
     args: dict[str, Any] = {"command": command, "timeout": timeout or default_timeout()}
     if cwd is not None:
         args["cwd"] = cwd
     if approval_id is not None:
         args["approval_id"] = approval_id
-    return await node_call(node, "execute", args, timeout=timeout)
+    return await node_call(node, "execute", args, timeout=timeout, gateway_approval_id=gateway_approval_id)
 
 
 @mcp.tool(title="Node diagnostics", annotations=READ)
@@ -782,7 +847,7 @@ async def ssh_execute(target: str, command: str, cwd: str | None = None, timeout
         if CTX.ssh is None:
             raise RuntimeError("SSH targets module is unavailable on this gateway")
         result = await CTX.ssh.execute(target, command, cwd=cwd, timeout=int(timeout or default_timeout()), approval_id=approval_id,
-                                       max_output=max_output(), observe=_ssh_stage)
+                                       max_output=max_output(), observe=_ssh_stage, principal_key=_owner_key(), principal=_principal_name())
     except ApprovalRequired as exc:
         _ssh_stage("approval_required", approval_id=exc.approval_id)
         raise
@@ -1043,7 +1108,14 @@ async def _policy_filtered_list_tools():
         if tool_enabled(tool.name):
             required = TOOL_META.get(tool.name, {}).get("scope", "loopback:exec")
             schemes = [{"type": "oauth2", "scopes": [required]}]
-            tools.append(tool.model_copy(update={"meta": {**(tool.meta or {}), "securitySchemes": schemes}}))
+            metadata = {**(tool.meta or {}), "securitySchemes": schemes}
+            if tool.name == "execute":
+                principal = CURRENT_PRINCIPAL.get()
+                # Only a capability hint. Each invocation still checks the
+                # precise command, target, cwd, scope, approval and sandbox.
+                metadata["loopback/executable"] = bool(
+                    principal and principal.has(required) and POLICY.shell_enabled("local")[0])
+            tools.append(tool.model_copy(update={"meta": metadata}))
     return tools
 
 
@@ -1109,6 +1181,8 @@ class McpGate:
 
     async def _handle(self, scope, receive, send):
         chunks: list[bytes] = []
+        received = 0
+        limit = CTX.config.data.get("max_mcp_request_bytes", 16 * 1024 * 1024)
         more = True
         while more:
             message = await receive()
@@ -1116,7 +1190,14 @@ class McpGate:
                 return
             if message.get("type") != "http.request":
                 continue
-            chunks.append(message.get("body", b""))
+            chunk = message.get("body", b"")
+            received += len(chunk)
+            if received > limit:
+                AUDIT.record("mcp", "request_too_large")
+                response = JSONResponse({"error": "MCP request exceeds configured size limit"}, status_code=413,
+                                        headers=auth_http.NO_STORE)
+                return await response(scope, receive, send)
+            chunks.append(chunk)
             more = bool(message.get("more_body", False))
         body = b"".join(chunks)
         used = False
@@ -1215,6 +1296,45 @@ class McpGate:
                         response = auth_http.forbidden_scope(CTX, request, required, description)
                     return await response(scope, receive, send)
 
+                # --- security controls: deny before dispatch ---
+                # Checks read fresh state from the persistent store on every
+                # call.  Controls are cumulative; all active ones must be
+                # lifted.  Order: gateway → grant/api_token → tool → target.
+                # Only the scope type and control_id are forwarded — the
+                # owner-authored reason is kept server-side to avoid leaking
+                # free text to MCP clients or audit fields.
+                _api_token_id: str | None = None
+                _grant_family_id: str | None = None
+                if principal is not None:
+                    if principal.kind == "api_token":
+                        _api_token_id = principal.token_id
+                    elif principal.kind == "oauth":
+                        _grant_family_id = principal.family_id
+                try:
+                    CONTROLS.check_all(
+                        tool,
+                        family_id=_grant_family_id,
+                        api_token_id=_api_token_id,
+                        target=alias,
+                    )
+                except ControlDenied as exc:
+                    _trace_stage("policy_denied", error_type="ControlDenied",
+                                 control_id=exc.control_id)
+                    # Audit record: scope type only, no owner-authored text.
+                    AUDIT.record(tool, "control_denied", target=target,
+                                 principal=principal.display if principal else None,
+                                 principal_kind=principal.kind if principal else None,
+                                 detail={"control_id": exc.control_id,
+                                         "scope_type": str(exc)})
+                    ctrl_response = JSONResponse(
+                        {"jsonrpc": "2.0", "id": payload_id,
+                         "error": {"code": -32001,
+                                   "message": str(exc),
+                                   "data": {"control_id": exc.control_id}}},
+                        status_code=200,
+                    )
+                    return await ctrl_response(scope, receive, send)
+
         status_code = 200
 
         async def wrapped_send(message):
@@ -1301,7 +1421,7 @@ class AdminGate:
 # Application assembly
 # ---------------------------------------------------------------------------
 def _allowed_origins() -> list[str]:
-    origins = [f"https://{h}" for h in CTX.config.public_hosts()]
+    origins = [f"https://{h}" for h in CTX.config.public_authorities()]
     origins += list(CTX.config.data.get("auth", {}).get("allowed_origins", []))
     origins += [f"http://127.0.0.1:{CTX.config.port}", f"http://localhost:{CTX.config.port}"]
     return list(dict.fromkeys(origins))
@@ -1313,15 +1433,15 @@ inner = mcp.streamable_http_app(transport_security=security, stateless_http=True
 
 async def mcp_transport(scope, receive, send):
     # Ingress changes are applied in the dashboard without restarting MCP.
-    hosts = CTX.config.public_hosts()
+    hosts = CTX.config.public_authorities()
     origins = _allowed_origins()
     security.allowed_hosts = [
-        *(value for host in hosts for value in (host, f"{host}:*")),
+        *hosts, *(f"{host}:443" for host in hosts if ":" not in host),
         "127.0.0.1:*", "localhost:*", "[::1]:*",
     ]
     security.allowed_origins = [
         *origins, "http://127.0.0.1:*", "http://localhost:*",
-        *(f"https://{host}:*" for host in hosts),
+        *(f"https://{host}:443" for host in hosts if ":" not in host),
     ]
     cors = CORSMiddleware(
         McpGate(inner), allow_origins=origins,

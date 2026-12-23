@@ -37,18 +37,14 @@ class NgrokMixin:
     """Methods use IngressManager's lock, config transaction helpers and context."""
 
     @contextlib.contextmanager
-    def _ngrok_guard(self):
+    def _provider_guard(self, provider="ngrok"):
         """Serialize helpers and dashboard requests, including across processes."""
         with self._lock:
-            if getattr(self, "_ngrok_lock_depth", 0):
-                self._ngrok_lock_depth += 1
-                try:
-                    yield
-                finally:
-                    self._ngrok_lock_depth -= 1
+            if getattr(self, "_held_provider", None) == provider:
+                yield
                 return
             self.cfg_dir.mkdir(parents=True, exist_ok=True)
-            fd = os.open(self.cfg_dir / "ngrok.lock", os.O_CREAT | os.O_RDWR, 0o600)
+            fd = os.open(self.cfg_dir / f"{provider}.lock", os.O_CREAT | os.O_RDWR, 0o600)
             locked = False
             try:
                 if os.fstat(fd).st_size == 0:
@@ -66,13 +62,13 @@ class NgrokMixin:
                         locked = True
                     except OSError:
                         if time.monotonic() >= deadline:
-                            raise ValueError("Another ngrok operation is still in progress") from None
+                            raise ValueError(f"Another {provider} operation is still in progress") from None
                         time.sleep(0.05)
-                self._ngrok_lock_depth = 1
+                self._held_provider = provider
                 try:
                     yield
                 finally:
-                    self._ngrok_lock_depth = 0
+                    self._held_provider = None
             finally:
                 if locked:
                     if os.name == "nt":
@@ -122,7 +118,7 @@ class NgrokMixin:
     def start_ngrok(self, config: dict[str, Any] | None = None) -> dict[str, Any]:
         from ingress import FQDN_RE, _atomic_write
         cfg = config if config is not None else self._cfg("ngrok")
-        with self._ngrok_guard():
+        with self._provider_guard():
             if self._owned_ngrok_pid():
                 return {"ok": True, "action": "already-running"}
             if not cfg.get("enabled"):
@@ -176,7 +172,7 @@ class NgrokMixin:
             return {"ok": True, "action": "started", "verification": "Process started. Test the authenticated MCP connection before use."}
 
     def stop_ngrok(self, timeout: float = 5.0) -> dict[str, Any]:
-        with self._ngrok_guard():
+        with self._provider_guard():
             pid = self._owned_ngrok_pid()
             if pid:
                 proc = getattr(self, "_ngrok_proc", None)
@@ -224,7 +220,7 @@ class NgrokMixin:
             updates["config_file"] = str(self._expand(config_file).resolve())
         if enabled and (not isinstance(updates.get("hostname"), str) or not FQDN_RE.fullmatch(updates["hostname"])):
             raise IngressError("ngrok requires a fixed fully-qualified hostname from your account")
-        with self._ngrok_guard():
+        with self._provider_guard():
             marker = self._backup_marker()
             try:
                 self.stop_ngrok()
@@ -249,5 +245,5 @@ class NgrokMixin:
     def stop_all(self) -> dict[str, Any]:
         """Stop only Loopback-owned processes. Existing Serve/Funnel routes remain intact."""
         ngrok = self.stop_ngrok()
-        cloudflare = self.stop_cloudflare()
+        cloudflare = self.stop_cloudflare(preserve_external=True)
         return {"ok": bool(ngrok.get("ok") and cloudflare.get("ok")), "ngrok": ngrok, "cloudflare": cloudflare}
