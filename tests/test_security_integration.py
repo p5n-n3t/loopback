@@ -76,6 +76,20 @@ class SecurityIntegration(unittest.TestCase):
             self.assertEqual(advisory["coverage"], "unknown")
             self.assertFalse(advisory["authenticated_source"])
             self.assertFalse(advisory["auto_refresh"])
+            path = "/api/admin/security/advisories/refresh"
+            request = {"packages":[{"name":"fixture-package","ecosystem":"PyPI"}]}
+            self.assertEqual(client.post(path, headers=headers, json=request).status_code,400)
+            request["consent"] = True
+            from security_advisories import OsvRefreshResult
+            response = OsvRefreshResult(ok=True, packages_queried=1, advisories_found=0,
+                                        package_advisories=(), errors=(), source_label="fixture",
+                                        issued_at="2026-12-23T00:00:00Z", coverage="full")
+            with patch("admin_api.OsvRefresher.refresh", return_value=response) as refresh:
+                self.assertEqual(client.post(path, json=request).status_code,403)
+                result = client.post(path, headers=headers, json=request)
+                self.assertEqual(result.status_code,200,result.text)
+                self.assertEqual(result.json()["coverage"],"full")
+                refresh.assert_called_once()
             self.assertEqual(client.get("/api/admin/security/learning").json()["state"], "disabled")
             path = "/api/admin/security/learning"
             for action, expected in [("enable", True), ("freeze", True), ("reset", True), ("disable", False)]:

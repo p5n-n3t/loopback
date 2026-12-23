@@ -1629,12 +1629,17 @@ ${card('Denied tools', H`<p class="small muted">Always wins over allowed.</p>${t
 ${card('Approvals & sandbox', H`${fld('Approval lifetime (seconds)', 'f_approval_ttl_seconds', inp('approval_ttl_seconds', policy.approval_ttl_seconds, { type: 'number', extra: 'min="30" max="86400"' }))}
 <label class="check"><input type="checkbox" name="sandbox_required"${chk(policy.sandbox_required)}> <span>Require an OS sandbox for restricted shell<small>Custom profile only; built-in profiles set this themselves.</small></span></label>`, 'c4')}
 <div class="c12 row end"><button type="button" data-act="refresh">Discard</button><button type="submit" class="primary">Save security policy</button></div></form>
-<div class="grid">${sEvCard(er)}${sValCard(vr,sOwn(sess,vr))}${sResourceCard(rr,sOwn(sess,rr))}${learnCard(learn,sOwn(sess,learn))}${card('Security advisories',adv.ok?kv([['Coverage',adv.data.coverage],['Mode',adv.data.mode],['Imported records',adv.data.advisory_count],['Stale',adv.data.staleness?.is_stale?'yes':'no'],['Authenticated feed','unavailable']]):sMiss('Advisory data',adv),'c12')}
+<div class="grid">${sEvCard(er)}${sValCard(vr,sOwn(sess,vr))}${sResourceCard(rr,sOwn(sess,rr))}${learnCard(learn,sOwn(sess,learn))}${card('Security advisories',H`${adv.ok?kv([['Coverage',adv.data.coverage],['Mode',adv.data.mode],['Imported records',adv.data.advisory_count],['Offline data stale',adv.data.staleness?.is_stale?'yes':'no'],['Last OSV check',adv.data.last_osv_check?.issued_at||'none'],['OSV coverage',adv.data.last_osv_check?.coverage||'unknown']]):sMiss('Advisory data',adv)}<form data-form="osv">${fld('PyPI package','osvpkg',inp('package','',{id:'osvpkg',req:true}))}<label><input type="checkbox" name="consent" required> Send this package name to OSV</label><button>Check</button>${errBox}</form><div id="osvResult"></div>`,'c12')}
 ${card('Session & CSRF', kv([['Session cookie', H`<code>loopback_admin</code> · HttpOnly · SameSite=Strict`], ['CSRF protection', H`${badge('active', 'ok')} header <code>X-Loopback-CSRF</code> on every change`], ['Session expires', sess ? time(sess.expires_at) : null], ['Dashboard password', sess ? okb(sess.password_set, 'set', 'not set') : null], ['Content-Security-Policy', H`<code class="small">default-src 'self'; frame-ancestors 'none'</code>`]]), { cls: 'c6', actions: H`${lnk('#/auth', 'Sessions')}` })}
 ${card('Configuration rollback', H`<p class="muted">Restore the newest automatic backup of <code>config.json</code> (taken before every change).</p><div class="row end"><button class="danger" data-act="rollback">Roll back configuration</button></div>`)}
 ${shieldCard(shield)}
 ${card('Auth events', table(['When', 'Event', 'Principal', 'IP'], arr(auth && auth.events).slice(0, 30).map(e => H`<tr><td>${time(e.ts)}</td><td>${e.event}</td><td>${e.principal || ''}</td><td>${e.ip || ''}</td></tr>`), 'No events.'), 'c12')}</div>`);
 ['deny_command_patterns', 'require_approval_patterns'].forEach(id => { const t = $('#' + id); t.dataset.input = 'regex'; I.regex(t); });
+};
+F.osv=async(f,o)=>{
+if(!f.elements.consent.checked)throw new ApiError('Consent required',400);
+const r=await post('/api/admin/security/advisories/refresh',{consent:true,packages:[{name:o.package,ecosystem:'PyPI'}]});
+$('#osvResult').innerHTML=String(H`<p>Coverage: ${r.coverage} · Advisories: ${arr(r.advisories).length} · Errors: ${r.errors}</p>${table(['ID','Package','Severity'],arr(r.advisories).map(a=>H`<tr><td>${a.osv_id}</td><td>${a.package_name}</td><td>${a.severity||'unknown'}</td></tr>`))}`);
 };
 F['sec-pause']=async(f,o)=>{
 const scope=o.scope||'grant',ref=scope==='gateway'?(o.ref||'all'):o.ref,reason=o.reason;

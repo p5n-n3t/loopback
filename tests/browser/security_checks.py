@@ -85,6 +85,20 @@ def check_security(page, passed):
     assert not api(page, "security/value")["comparison_ready"]
     passed("usage-import")
 
+    osv = page.locator("form[data-form='osv']")
+    osv.locator("#osvpkg").fill("fixture-package")
+    osv.locator("input[name='consent']").check()
+    def mock_osv(route):
+        payload = route.request.post_data_json
+        assert payload == {"consent": True, "packages": [{"name": "fixture-package", "ecosystem": "PyPI"}]}
+        route.fulfill(status=200, content_type="application/json", body=json.dumps({
+            "coverage":"full","advisories":[{"osv_id":"FIXTURE-1","package_name":"fixture-package","severity":None}],"errors":0}))
+    page.route("**/api/admin/security/advisories/refresh", mock_osv)
+    osv.locator("button[type='submit'],button:not([type])").click()
+    page.get_by_text("FIXTURE-1", exact=True).wait_for()
+    page.unroute("**/api/admin/security/advisories/refresh", mock_osv)
+    passed("osv")
+
     policy0 = api(page, "policy")
     deny_orig = list(policy0.get("deny_command_patterns") or [])
     approval_orig = list(policy0.get("require_approval_patterns") or [])

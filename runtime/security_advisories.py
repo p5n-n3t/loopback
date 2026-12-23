@@ -1,10 +1,16 @@
-"""Offline security advisory ingestion and version/staleness/rollback guard.
+"""Offline security advisory ingestion and version/staleness/rollback guard,
+with an opt-in online refresh using the public OSV API.
 
 Design rules (consistent with the product's existing security patterns):
 
-* No network calls, ever.  Advisory data is embedded here or loaded from a
-  local file path the caller supplies; retrieval from remote sources is the
-  caller's responsibility and must happen outside this module.
+* Offline by default.  The core advisory infrastructure (AdvisoryStore,
+  AdvisoryBundle, advisory_check) makes no network calls.  Advisory data is
+  embedded here or loaded from a local file path the caller supplies.
+* Opt-in network refresh.  OsvRefresher may query the public OSV API only when
+  both ``OsvRefreshConfig.enabled`` and ``OsvRefreshConfig.privacy_consent``
+  are explicitly set to ``True`` by the operator.  Default state is fully
+  disabled.  The OSV API receives only: package name and ecosystem string — no
+  hostnames, tokens, user data, or project-specific identifiers are sent.
 * No code execution from feed data.  Advisories are plain structured records;
   the ingest path only deserialises JSON and validates a SHA-256 digest.
 * Explicit provenance.  Every ingested bundle records its ``source_label``,
@@ -20,15 +26,18 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
 import threading
 import time
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 try:
     from audit import _create_private_file
@@ -754,6 +763,535 @@ def advisory_check(config_dir: Path | str, version: str) -> dict[str, Any]:
         "staleness": store.staleness().__dict__,
         "note": "advisory only — no enforcement; operator review required",
     }
+
+
+# ---------------------------------------------------------------------------
+# Opt-in OSV refresh — requires explicit enabled + privacy_consent flags
+# ---------------------------------------------------------------------------
+
+_PRINTABLE_ASCII_RE = re.compile(r'^[\x20-\x7e]+$')
+
+
+def _validate_osv_string(label: str, value: object, max_len: int) -> None:
+    """Reject empty, oversized, or non-printable-ASCII strings."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{label} must be a non-empty string")
+    if len(value) > max_len:
+        raise ValueError(f"{label} exceeds {max_len} characters")
+    if not _PRINTABLE_ASCII_RE.fullmatch(value):
+        raise ValueError(f"{label} contains non-printable or non-ASCII characters")
+
+
+@dataclass(frozen=True)
+class OsvPackageSpec:
+    """A single package to query against the public OSV vulnerability database.
+
+    Only ``name`` and ``ecosystem`` are sent to the API.  No version,
+    hostname, token, or project identifier is included in the request.
+    """
+
+    name: str
+    """Package name as registered in the ecosystem, e.g. ``"requests"``."""
+
+    ecosystem: str
+    """Ecosystem identifier, e.g. ``"PyPI"``, ``"npm"``, ``"Go"``."""
+
+    def __post_init__(self) -> None:
+        _validate_osv_string("OsvPackageSpec.name", self.name, 200)
+        _validate_osv_string("OsvPackageSpec.ecosystem", self.ecosystem, 100)
+
+
+@dataclass(frozen=True)
+class OsvRefreshConfig:
+    """Configuration for the opt-in OSV advisory refresh.
+
+    Both ``enabled`` **and** ``privacy_consent`` must be ``True`` before any
+    network request is attempted.  The default state is fully disabled.
+
+    Privacy note: the OSV API receives only the package ``name`` and
+    ``ecosystem`` string for each queried package.  No other data is sent.
+    See https://google.github.io/osv.dev/api/ for the upstream privacy policy.
+    """
+
+    enabled: bool = False
+    """Master switch.  Default ``False`` — no network calls without opt-in."""
+
+    privacy_consent: bool = False
+    """Operator must explicitly accept the data-sharing described above."""
+
+    packages: tuple[OsvPackageSpec, ...] = field(default_factory=tuple)
+    """Packages to query.  Empty by default — no queries without configuration."""
+
+    timeout_seconds: float = 10.0
+    """Per-request network timeout in seconds."""
+
+    max_retries: int = 3
+    """Maximum number of attempts per package before giving up."""
+
+    backoff_base: float = 2.0
+    """Exponential-backoff base; sleep = ``backoff_base ** attempt`` seconds."""
+
+    max_response_bytes: int = 512 * 1024
+    """Maximum accepted response size per package query (default 512 KiB)."""
+
+    max_advisories_per_package: int = 100
+    """Advisory cap per package — bounds memory and processing time."""
+
+    _MAX_PACKAGES = 50
+    _MAX_TIMEOUT_SECONDS = 30.0
+    _MAX_RETRIES = 3
+    _MAX_BACKOFF_BASE = 4.0
+    _MAX_RESPONSE_BYTES = 512 * 1024
+    _MAX_ADVISORIES_PER_PACKAGE = 100
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ValueError("enabled must be a bool")
+        if not isinstance(self.privacy_consent, bool):
+            raise ValueError("privacy_consent must be a bool")
+        if not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be a finite number > 0")
+        if self.timeout_seconds > self._MAX_TIMEOUT_SECONDS:
+            raise ValueError(f"timeout_seconds must be <= {self._MAX_TIMEOUT_SECONDS}")
+        if self.max_retries < 1:
+            raise ValueError("max_retries must be >= 1")
+        if self.max_retries > self._MAX_RETRIES:
+            raise ValueError(f"max_retries must be <= {self._MAX_RETRIES}")
+        if not math.isfinite(self.backoff_base) or self.backoff_base <= 1.0:
+            raise ValueError("backoff_base must be a finite number > 1.0")
+        if self.backoff_base > self._MAX_BACKOFF_BASE:
+            raise ValueError(f"backoff_base must be <= {self._MAX_BACKOFF_BASE}")
+        if self.max_response_bytes < 1:
+            raise ValueError("max_response_bytes must be >= 1")
+        if self.max_response_bytes > self._MAX_RESPONSE_BYTES:
+            raise ValueError(f"max_response_bytes must be <= {self._MAX_RESPONSE_BYTES}")
+        if self.max_advisories_per_package < 1:
+            raise ValueError("max_advisories_per_package must be >= 1")
+        if self.max_advisories_per_package > self._MAX_ADVISORIES_PER_PACKAGE:
+            raise ValueError(f"max_advisories_per_package must be <= {self._MAX_ADVISORIES_PER_PACKAGE}")
+        if len(self.packages) > self._MAX_PACKAGES:
+            raise ValueError(f"packages must not exceed {self._MAX_PACKAGES} entries")
+
+
+@dataclass(frozen=True)
+class OsvPackageAdvisory:
+    """An OSV advisory record preserving full package identity.
+
+    Never stored in AdvisoryStore, which is exclusively for Loopback's own
+    version advisories.
+    """
+
+    osv_id: str
+    package_name: str
+    ecosystem: str
+    severity: "str | None"
+    summary: str
+    cve: "str | None"
+    version_ranges: "tuple[str, ...]"
+    coverage: str
+
+    def as_dict(self) -> "dict[str, Any]":
+        return {
+            "osv_id": self.osv_id,
+            "package_name": self.package_name,
+            "ecosystem": self.ecosystem,
+            "severity": self.severity,
+            "summary": self.summary,
+            "cve": self.cve,
+            "version_ranges": list(self.version_ranges),
+            "coverage": self.coverage,
+        }
+
+
+@dataclass(frozen=True)
+class OsvRefreshResult:
+    """Outcome of a single :meth:`OsvRefresher.refresh` call."""
+
+    ok: bool
+    """``True`` when at least one package was queried successfully.
+    ``False`` when disabled, no packages configured, or all packages failed."""
+
+    packages_queried: int
+    """Number of packages successfully queried."""
+
+    advisories_found: int
+    """Total advisory records collected across all packages."""
+
+    package_advisories: "tuple[OsvPackageAdvisory, ...]"
+    """Per-package advisory records. Never fed into AdvisoryStore."""
+
+    errors: "tuple[str, ...]"
+    """Per-package error messages; empty on full success."""
+
+    source_label: str
+    """Provenance label, e.g. ``osv:PyPI:requests``."""
+
+    issued_at: str
+    """ISO 8601 UTC timestamp when the refresh completed."""
+
+    coverage: str
+    """``"full"`` only when all packages succeeded, no pagination occurred, the
+    cap was not hit, and every advisory has ECOSYSTEM-type ranges.
+    ``"unknown"`` in all other cases (disabled, empty, partial failure, pagination,
+    cap hit, non-ECOSYSTEM ranges)."""
+
+
+class OsvRefresher:
+    """Opt-in advisory refresh using the public OSV vulnerability database API.
+
+    Usage::
+
+        config = OsvRefreshConfig(
+            enabled=True,
+            privacy_consent=True,  # operator explicitly accepts
+            packages=(OsvPackageSpec("requests", "PyPI"),),
+        )
+        refresher = OsvRefresher(config)
+        result = refresher.refresh()
+        if result.ok:
+            for adv in result.package_advisories:
+                print(adv.osv_id, adv.coverage)
+
+    Both ``enabled`` and ``privacy_consent`` must be ``True`` or
+    :meth:`refresh` returns a disabled result (``ok=False``) with no network
+    activity.  OSV advisories are never fed into :class:`AdvisoryStore` — they
+    are returned as :class:`OsvPackageAdvisory` records for the caller to act on.
+
+    The ``_http_post`` and ``_sleep`` constructor arguments are seams for
+    unit testing; pass synthetic implementations to avoid real network calls.
+    """
+
+    _OSV_QUERY_URL: str = "https://api.osv.dev/v1/query"
+
+    def __init__(
+        self,
+        config: OsvRefreshConfig,
+        *,
+        _http_post: "Callable[[str, bytes, float], bytes] | None" = None,
+        _sleep: "Callable[[float], None] | None" = None,
+    ) -> None:
+        self._config = config
+        self._http_post: Callable[[str, bytes, float], bytes] = (
+            _http_post or self._default_http_post
+        )
+        self._sleep: Callable[[float], None] = _sleep or time.sleep
+
+    # ------------------------------------------------------------------ public
+
+    def is_enabled(self) -> bool:
+        """Return True only when both ``enabled`` and ``privacy_consent`` are set."""
+        return self._config.enabled and self._config.privacy_consent
+
+    def refresh(self) -> OsvRefreshResult:
+        """Fetch OSV advisories for all configured packages.
+
+        Returns a disabled :class:`OsvRefreshResult` (``ok=False``,
+        ``coverage="unknown"``) without making any network calls when
+        :meth:`is_enabled` returns ``False`` or no packages are configured.
+
+        On partial failure (some packages succeed, some fail) ``ok`` is still
+        ``True`` and the ``errors`` tuple lists per-package messages, but
+        ``coverage`` is always ``"unknown"`` whenever any failure, pagination,
+        advisory cap, or non-ECOSYSTEM range is encountered.
+
+        No advisory enforcement is applied; the returned records are advisory only.
+        OSV advisories are never fed into :class:`AdvisoryStore`.
+        """
+        issued_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+        if not self.is_enabled():
+            return OsvRefreshResult(
+                ok=False,
+                packages_queried=0,
+                advisories_found=0,
+                package_advisories=(),
+                errors=(
+                    "OSV refresh is disabled; set enabled=True and "
+                    "privacy_consent=True in OsvRefreshConfig",
+                ),
+                source_label="osv:disabled",
+                issued_at=issued_at,
+                coverage="unknown",
+            )
+
+        if not self._config.packages:
+            return OsvRefreshResult(
+                ok=False,
+                packages_queried=0,
+                advisories_found=0,
+                package_advisories=(),
+                errors=("no packages configured",),
+                source_label="osv:empty",
+                issued_at=issued_at,
+                coverage="unknown",
+            )
+
+        all_advisories: list[OsvPackageAdvisory] = []
+        errors: list[str] = []
+        packages_queried = 0
+        coverage_full = True
+
+        for spec in self._config.packages:
+            try:
+                vulns, truncated = self._fetch_package(spec)
+                if truncated or len(vulns) > self._config.max_advisories_per_package:
+                    coverage_full = False
+                # Non-dict or id-less entries are protocol violations; detect
+                # them before _vulns_to_advisories silently drops them so that
+                # malformed items can never produce full coverage.
+                _capped = vulns[:self._config.max_advisories_per_package]
+                if any(
+                    not isinstance(v, dict) or not str(v.get("id") or "").strip()
+                    for v in _capped
+                ):
+                    coverage_full = False
+                advs = self._vulns_to_advisories(vulns, spec, truncated=truncated)
+                for adv in advs:
+                    if adv.coverage == "unknown":
+                        coverage_full = False
+                all_advisories.extend(advs)
+                packages_queried += 1
+            except Exception as exc:
+                errors.append(f"{spec.ecosystem}:{spec.name}: {exc}")
+                coverage_full = False
+
+        source_label = "osv:" + ",".join(
+            f"{s.ecosystem}:{s.name}" for s in list(self._config.packages)[:10]
+        )
+
+        ok = packages_queried > 0
+        if not ok:
+            coverage_full = False
+
+        return OsvRefreshResult(
+            ok=ok,
+            packages_queried=packages_queried,
+            advisories_found=len(all_advisories),
+            package_advisories=tuple(all_advisories),
+            errors=tuple(errors),
+            source_label=source_label,
+            issued_at=issued_at,
+            coverage="full" if coverage_full else "unknown",
+        )
+
+    # ------------------------------------------------------------------ internal
+
+    @staticmethod
+    def _default_http_post(url: str, payload: bytes, timeout: float) -> bytes:
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+            return resp.read(512 * 1024 + 1)
+
+    def _post_with_backoff(self, url: str, payload: bytes) -> bytes:
+        """POST with exponential back-off; raises the last exception on exhaustion."""
+        last_exc: Exception = RuntimeError("OSV request failed")
+        for attempt in range(max(1, self._config.max_retries)):
+            try:
+                data = self._http_post(url, payload, self._config.timeout_seconds)
+                if len(data) > self._config.max_response_bytes:
+                    raise ValueError(
+                        f"OSV response exceeds {self._config.max_response_bytes} bytes"
+                    )
+                return data
+            except Exception as exc:  # network, timeout, size
+                last_exc = exc
+                if attempt < self._config.max_retries - 1:
+                    self._sleep(self._config.backoff_base ** attempt)
+        raise last_exc
+
+    def _fetch_package(self, spec: "OsvPackageSpec") -> "tuple[list[dict[str, Any]], bool]":
+        """Query OSV for all advisories affecting *spec*.
+
+        Returns ``(vulns, truncated)`` where ``truncated=True`` when
+        ``next_page_token`` is present (pagination not followed).
+
+        Raises :class:`ValueError` when the response is not a JSON object, or
+        when the ``vulns`` field (if present) is not a JSON array.  Callers
+        treat these as fetch failures and record them as errors; a non-object
+        or non-array response must never silently become an empty success.
+        """
+        payload = json.dumps(
+            {"package": {"name": spec.name, "ecosystem": spec.ecosystem}},
+            separators=(",", ":"),
+            ensure_ascii=True,
+        ).encode("utf-8")
+        raw = self._post_with_backoff(self._OSV_QUERY_URL, payload)
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(
+                f"OSV API returned {type(data).__name__!r} instead of an object"
+            )
+        vulns = data.get("vulns")
+        truncated = bool(data.get("next_page_token"))
+        if vulns is None:
+            return [], truncated
+        if not isinstance(vulns, list):
+            raise ValueError(
+                f"OSV API 'vulns' field is {type(vulns).__name__!r} instead of an array"
+            )
+        return list(vulns), truncated
+
+    # ------------------------------------------------------------------ conversion
+
+    @staticmethod
+    def _severity_from_osv(vuln: "dict[str, Any]") -> "str | None":
+        """Map CVSS V3 score to a severity string, or None when unavailable."""
+        for entry in vuln.get("severity") or []:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("type") == "CVSS_V3":
+                try:
+                    score = float(entry["score"])
+                except (KeyError, TypeError, ValueError):
+                    return None  # CVSS V3 entry present but score unparseable
+                if score >= 9.0:
+                    return "critical"
+                if score >= 7.0:
+                    return "high"
+                if score >= 4.0:
+                    return "medium"
+                return "low"
+        return None  # no CVSS V3 entry
+
+    @staticmethod
+    def _extract_ranges(events: list[dict[str, Any]]) -> list[str]:
+        """Convert an OSV range events list to a list of ``>= X, < Y`` specifiers.
+
+        Each introduced/fixed pair in *events* produces one specifier string.
+        Open-ended introduced ranges (no matching fixed) produce ``>= X``.
+        ``introduced: "0"`` is the OSV sentinel for "from the beginning" and
+        is omitted from the specifier (yielding ``< fixed`` alone).
+        """
+        specs: list[str] = []
+        introduced: str | None = None
+        for ev in events if isinstance(events, list) else []:
+            if not isinstance(ev, dict):
+                continue
+            if "introduced" in ev:
+                val = str(ev["introduced"])
+                introduced = None if val == "0" else val
+            elif "fixed" in ev:
+                fixed = str(ev["fixed"])
+                parts = []
+                if introduced:
+                    parts.append(f">= {introduced}")
+                parts.append(f"< {fixed}")
+                specs.append(", ".join(parts))
+                introduced = None
+            elif "last_affected" in ev:
+                last = str(ev["last_affected"])
+                parts = []
+                if introduced:
+                    parts.append(f">= {introduced}")
+                parts.append(f"<= {last}")
+                specs.append(", ".join(parts))
+                introduced = None
+        if introduced:
+            specs.append(f">= {introduced}")
+        return specs
+
+    @staticmethod
+    def _cve_from_aliases(aliases: Any) -> str | None:
+        """Return the first CVE alias, or ``None``."""
+        if not isinstance(aliases, list):
+            return None
+        for alias in aliases:
+            if isinstance(alias, str) and alias.startswith("CVE-"):
+                return alias
+        return None
+
+    def _vulns_to_advisories(
+        self,
+        vulns: "list[dict[str, Any]]",
+        spec: "OsvPackageSpec",
+        *,
+        truncated: bool = False,
+    ) -> "list[OsvPackageAdvisory]":
+        """Convert raw OSV vuln dicts into :class:`OsvPackageAdvisory` records.
+
+        One record per OSV ID.  Coverage is ``"full"`` only when all matched
+        ranges are ECOSYSTEM type, at least one range was extracted, and the
+        response was not paginated.  All other cases set ``coverage="unknown"``.
+        """
+        result: list[OsvPackageAdvisory] = []
+        seen_ids: set[str] = set()
+
+        for vuln in vulns[: self._config.max_advisories_per_package]:
+            if not isinstance(vuln, dict):
+                continue
+            vid = str(vuln.get("id") or "").strip()
+            if not vid or vid in seen_ids:
+                continue
+
+            raw_summary = str(
+                vuln.get("summary") or vuln.get("details") or f"See OSV advisory {vid}"
+            )
+            summary = raw_summary[:200]
+            severity = self._severity_from_osv(vuln)
+            cve = self._cve_from_aliases(vuln.get("aliases"))
+
+            # Strict match: name AND ecosystem
+            matched_entry: "dict[str, Any] | None" = None
+            for affected in vuln.get("affected") or []:
+                if not isinstance(affected, dict):
+                    continue
+                pkg = affected.get("package") or {}
+                if not isinstance(pkg, dict):
+                    continue
+                if pkg.get("name") != spec.name:
+                    continue
+                if pkg.get("ecosystem", "").lower() != spec.ecosystem.lower():
+                    continue
+                matched_entry = affected
+                break
+
+            if matched_entry is None:
+                continue
+
+            # Process ranges — only ECOSYSTEM type maps to version specifiers
+            ecosystem_ranges: list[str] = []
+            has_unsupported = False
+            range_entries = matched_entry.get("ranges") or []
+            has_any_range = bool(range_entries)
+
+            for rng in range_entries:
+                if not isinstance(rng, dict):
+                    continue
+                rtype = rng.get("type")
+                if rtype == "ECOSYSTEM":
+                    extracted = self._extract_ranges(rng.get("events") or [])
+                    ecosystem_ranges.extend(extracted)
+                else:
+                    has_unsupported = True  # GIT, SEMVER, or unknown
+
+            # versions-only entry (no ranges, but has a versions list)
+            if not has_any_range and matched_entry.get("versions"):
+                has_unsupported = True
+
+            # Determine coverage
+            if truncated or has_unsupported or not has_any_range or not ecosystem_ranges:
+                coverage = "unknown"
+            else:
+                coverage = "full"
+
+            seen_ids.add(vid)
+            result.append(OsvPackageAdvisory(
+                osv_id=vid,
+                package_name=spec.name,
+                ecosystem=spec.ecosystem,
+                severity=severity,
+                summary=summary,
+                cve=cve,
+                version_ranges=tuple(ecosystem_ranges),
+                coverage=coverage,
+            ))
+
+        return result
 
 
 def main() -> int:

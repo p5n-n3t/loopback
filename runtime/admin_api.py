@@ -31,7 +31,7 @@ from security_projection import project_events
 from security_limits import assess_disk_from_config, capabilities
 from security_value_store import SecurityValueStore, LedgerStoreError
 from security_value import LedgerError
-from security_advisories import AdvisoryStore
+from security_advisories import AdvisoryStore, OsvPackageSpec, OsvRefreshConfig, OsvRefresher
 from security_learning import assess, BUCKET_SECONDS
 
 
@@ -607,12 +607,47 @@ def routes(ctx: AppContext) -> list[Route]:
         ctx.audit.record("security_learning.change", "ok", detail={"action": action})
         return await security_learning(request)
 
+    osv_lock = asyncio.Lock()
+    osv_recent: dict[str, Any] = {}
+
+    async def security_advisories_refresh(request: Request) -> Response:
+        body = await read_json(request)
+        if body.get("consent") is not True:
+            return bad_request("Explicit consent to share package names with OSV is required")
+        records = body.get("packages")
+        if not isinstance(records, list) or len(records) != 1:
+            return bad_request("Provide exactly one package")
+        try:
+            packages = tuple(OsvPackageSpec(name=item["name"], ecosystem=item["ecosystem"])
+                             for item in records if isinstance(item, dict))
+            if len(packages) != len(records):
+                raise ValueError("invalid package")
+            config = OsvRefreshConfig(enabled=True, privacy_consent=True, packages=packages,
+                                      timeout_seconds=5, max_retries=1)
+            if osv_lock.locked():
+                return bad_request("An advisory check is already running", status=409)
+            async with osv_lock:
+                result = await asyncio.to_thread(OsvRefresher(config).refresh)
+                osv_recent.clear()
+                osv_recent.update({"coverage": result.coverage, "issued_at": result.issued_at,
+                                   "ok": result.ok, "packages_queried": result.packages_queried})
+        except (KeyError, TypeError, ValueError):
+            return bad_request("Invalid package list")
+        ctx.audit.record("security_advisories.refresh", "ok" if result.ok else "error",
+                         detail={"packages": len(packages), "results": result.advisories_found,
+                                 "coverage": result.coverage})
+        return ok({"ok": result.ok, "coverage": result.coverage,
+                   "packages_queried": result.packages_queried,
+                   "advisories": [item.as_dict() for item in result.package_advisories],
+                   "errors": len(result.errors), "issued_at": result.issued_at})
+
     async def security_advisories(request: Request) -> Response:
         store = AdvisoryStore(ctx.cfg_dir)
         summary = store.summary()
         return ok({"coverage": "unknown", "mode": "manual offline import",
                    "authenticated_source": False, "auto_refresh": False,
-                   "advisory_count": summary["advisory_count"], "staleness": summary["staleness"]})
+                   "advisory_count": summary["advisory_count"], "staleness": summary["staleness"],
+                   "last_osv_check": dict(osv_recent) if osv_recent else None})
 
     async def security_resources(request: Request) -> Response:
         settings = ctx.config.data["maintenance"]
@@ -785,6 +820,7 @@ def routes(ctx: AppContext) -> list[Route]:
         Route("/api/admin/security/events", security_events, methods=["GET"]),
         Route("/api/admin/security/resources", security_resources, methods=["GET"]),
         Route("/api/admin/security/advisories", security_advisories, methods=["GET"]),
+        Route("/api/admin/security/advisories/refresh", security_advisories_refresh, methods=["POST"]),
         Route("/api/admin/security/learning", security_learning, methods=["GET"]),
         Route("/api/admin/security/learning", security_action, methods=["POST"]),
         Route("/api/admin/security/value", security_value, methods=["GET"]),
