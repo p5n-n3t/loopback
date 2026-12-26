@@ -25,13 +25,20 @@ See [TUNNEL-PROVIDERS.md](TUNNEL-PROVIDERS.md) for evaluation and unsupported ch
 
 For Cloudflare, choose the browser sign-in option when prompted. The installer
 checks whether `cloudflared` is installed, starts `cloudflared tunnel login` if
-the current user has no usable OAuth certificate, creates a named tunnel, and
+the current user has no OAuth certificate, creates or reuses a named tunnel, and
 routes the requested hostname to it. The browser flow asks you to select the
 Cloudflare zone that owns the hostname. The account certificate and per-tunnel
 credentials stay under `~/.cloudflared` with owner-only permissions. Existing
 YAML, token-file, and tunnel-ID choices remain available. The browser flow
 requires a terminal; non-interactive installs must provide an existing tunnel
-credential/configuration.
+credential/configuration. On a headless host, open the authorization URL on a
+separate device while the installer runs in your SSH terminal. If authorization
+is interrupted or an existing DNS record blocks routing, rerun after resolving
+the issue. See [Cloudflare setup and retry behavior](CLOUDFLARE.md#enabling).
+
+`loopback report` gives separate results for local gateway readiness, public
+health and OAuth discovery, and client authorization. The installer advertises
+only the public endpoints that pass verification.
 
 Example new ngrok installation:
 

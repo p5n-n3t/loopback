@@ -1163,6 +1163,13 @@ def ask_install_questions(args: argparse.Namespace, found: dict[str, Any] | None
                 f"Install the verified agent-browser {AGENT_BROWSER_VERSION} CLI for this user? Browser policy stays disabled by default.")
         if args.install_agent_browser and not args.install_browser_engine:
             args.install_browser_engine = confirm("Also run the vendor's agent-browser install to download its browser engine?")
+    if args.cloudflare_oauth:
+        if args.ingress not in ("cloudflare", "both"):
+            die("--cloudflare-oauth requires Cloudflare ingress", 2)
+        if any((args.cloudflare_config, args.cloudflare_token_file, args.cloudflare_tunnel_id)):
+            die("Choose one Cloudflare setup method: browser OAuth, YAML, token file, or tunnel ID.", 2)
+        if not interactive:
+            die("Cloudflare browser OAuth needs an interactive terminal. Supply an existing tunnel ID, config, or token file for unattended setup.", 2)
     if args.tailscale_sudo and args.ingress not in ("tailscale", "both"):
         die("--tailscale-sudo requires Tailscale ingress", 2)
 
@@ -1182,96 +1189,72 @@ def setup_cloudflare_oauth(args: argparse.Namespace, home: Path) -> None:
     if not sys.stdin.isatty() or args.non_interactive:
         die("Cloudflare browser OAuth needs an interactive terminal. Rerun without --non-interactive, or supply an existing tunnel ID/config/token file.", 2)
 
+    args.host = args.host.lower()
     cert = home / ".cloudflared" / "cert.pem"
-    if cert.is_symlink():
-        die(f"Refusing to use linked Cloudflare certificate path: {cert}", 2)
-    authenticated = False
+    if cert.parent.is_symlink() or cert.is_symlink() or (cert.exists() and not cert.is_file()):
+        die(f"Refusing to use an unsafe Cloudflare certificate path: {cert}", 2)
     if cert.is_file():
         say(f"Cloudflare OAuth certificate found at {cert}.")
-        try:
-            use_existing = input("Check and reuse this Cloudflare login? [Y/n] ").strip().lower() not in {"n", "no"}
-        except EOFError:
-            die("Installation cancelled while selecting the Cloudflare login.", 2)
-        if use_existing:
-            try:
-                checked = subprocess.run([binary, "tunnel", "list", "--output", "json"],
-                                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
-                authenticated = checked.returncode == 0
-            except (OSError, subprocess.TimeoutExpired):
-                authenticated = False
-            if not authenticated:
-                say("The existing Cloudflare certificate could not authenticate; starting browser login.")
-    if not authenticated:
+        if not confirm("Check and reuse this Cloudflare login?", default=True, assume_yes=args.yes):
+            die(f"Move the existing certificate at {cert} to a private location and rerun to use a different login.", 2)
+    else:
         say("Cloudflare will open a browser login. Select the Cloudflare zone that owns the requested hostname.")
-        say("If this server cannot open a browser, copy the URL printed by cloudflared into your browser and finish authorization.")
-        result = subprocess.run([binary, "tunnel", "login"], check=False)
-        if result.returncode or not cert.is_file() or cert.is_symlink():
+        say("On a headless server, open the URL printed by cloudflared in a browser on another device.")
+        try:
+            result = subprocess.run([binary, "tunnel", "login"], check=False, timeout=600)
+        except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt):
+            die("Cloudflare OAuth was interrupted or unavailable. Rerun the installer to resume browser authorization.", 1)
+        if result.returncode or not cert.is_file() or cert.is_symlink() or cert.parent.is_symlink():
             die("Cloudflare OAuth did not complete. Rerun the installer and finish the browser authorization.", 1)
     try:
         os.chmod(cert, 0o600)
-    except OSError as exc:
-        die(f"Cloudflare login succeeded but the certificate permissions could not be secured: {exc}", 1)
+    except OSError:
+        die(f"Could not secure the Cloudflare certificate at {cert}. Check its owner and permissions before retrying.", 1)
 
-    label = args.host.split(".", 1)[0].lower()
-    tunnel_name = re.sub(r"[^a-z0-9_.-]+", "-", label).strip(".-")[:63]
-    if not tunnel_name:
-        die("Could not derive a safe tunnel name from the hostname.", 2)
+    from install_discovery import cloudflare_tunnel_id
+
+    tunnel_name = args.host.split(".", 1)[0]
+    prefix = [binary, "tunnel", "--origincert", str(cert)]
     try:
-        listed = subprocess.run([binary, "tunnel", "list", "--output", "json"],
-                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        die(f"Cloudflare OAuth completed, but tunnel listing failed: {exc}", 1)
-    if listed.returncode:
-        die("Cloudflare OAuth completed, but tunnel listing failed. Check the selected account and rerun.", 1)
-    try:
-        rows = json.loads(listed.stdout or "[]")
-        if isinstance(rows, dict):
-            rows = rows.get("result") or rows.get("tunnels") or []
-        if not isinstance(rows, list):
-            rows = []
-    except (json.JSONDecodeError, TypeError):
-        rows = []
-    same_name = [row for row in rows if isinstance(row, dict) and row.get("name") == tunnel_name]
-    if same_name:
-        tid = str(same_name[0].get("id") or "")
-        credentials = home / ".cloudflared" / f"{tid}.json"
-        if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", tid, re.I) or not credentials.is_file() or credentials.is_symlink():
-            die(f"A Cloudflare tunnel named {tunnel_name} already exists but its local credentials are unavailable. Choose a different hostname or configure that tunnel from Cloudflare.", 2)
-        say(f"Reusing existing named tunnel {tunnel_name}.")
+        tid = cloudflare_tunnel_id(prefix, tunnel_name)
+    except ValueError as exc:
+        die(f"{exc} Check the Cloudflare account and certificate at {cert} before retrying.", 1)
+    if tid:
+        say(f"Found existing named tunnel {tunnel_name}.")
     else:
         try:
-            created = subprocess.run([binary, "tunnel", "--output", "json", "create", tunnel_name],
-                                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            die(f"Cloudflare tunnel creation failed or timed out: {exc}. Check Cloudflare before retrying.", 1)
+            created = subprocess.run([*prefix, "create", tunnel_name], stdin=subprocess.DEVNULL,
+                                     capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt):
+            die("Cloudflare tunnel creation did not return a result. Rerun to check for the named tunnel before creating it.", 1)
         if created.returncode:
-            die("Cloudflare login succeeded, but tunnel creation failed: " + redact((created.stderr or created.stdout).strip())[:400], 1)
+            die(f"Cloudflare could not create tunnel {tunnel_name}. Check the account in Cloudflare and rerun to check for an existing tunnel.", 1)
         try:
-            result = json.loads(created.stdout or "{}")
-            tid = str(result.get("id") or "") if isinstance(result, dict) else ""
-        except (json.JSONDecodeError, TypeError):
-            tid = ""
-        if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", tid, re.I):
-            match = re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", created.stdout + created.stderr, re.I)
-            tid = match.group(0) if match else ""
+            tid = cloudflare_tunnel_id(prefix, tunnel_name)
+        except ValueError as exc:
+            die(f"{exc} Rerun to find the tunnel Cloudflare may have created.", 1)
         if not tid:
-            die("Cloudflare created or may have created a tunnel, but its ID could not be read. Check Cloudflare before retrying.", 1)
-        credentials = home / ".cloudflared" / f"{tid}.json"
-        if not credentials.is_file() or credentials.is_symlink():
-            die(f"Cloudflare created tunnel {tunnel_name}, but its local credential file is missing. Check {home / '.cloudflared'} before retrying.", 1)
-        try:
-            os.chmod(credentials, 0o600)
-        except OSError as exc:
-            die(f"Cloudflare created tunnel {tunnel_name}, but credential permissions could not be secured: {exc}", 1)
+            die(f"Cloudflare returned success but {tunnel_name} is not listed yet. Rerun to find the tunnel before creating it again.", 1)
         say(f"Created Cloudflare tunnel {tunnel_name}.")
 
+    credentials = cert.parent / f"{tid}.json"
+    if not credentials.is_file() or credentials.is_symlink():
+        die(f"Cloudflare tunnel {tunnel_name} has no usable local credential at {credentials}. Restore its credentials or supply an existing tunnel configuration.", 2)
+    data = read_json(credentials, None)
+    if (not isinstance(data, dict) or str(data.get("TunnelID")).lower() != tid
+            or not data.get("TunnelSecret") or not data.get("AccountTag")):
+        die(f"Cloudflare credential {credentials} is invalid or belongs to another tunnel. Restore the matching credential before retrying.", 2)
     try:
-        routed = subprocess.run([binary, "tunnel", "route", "dns", tid, args.host],
+        os.chmod(credentials, 0o600)
+    except OSError:
+        die(f"Could not secure the tunnel credential at {credentials}. Check its owner and permissions before retrying.", 1)
+    try:
+        routed = subprocess.run([*prefix, "route", "dns", "--overwrite-dns=false", tid, args.host],
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        die(f"Cloudflare DNS routing failed or timed out: {exc}. The tunnel was left intact; check DNS before retrying.", 1)
+    except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt):
+        die("Cloudflare DNS routing did not return a result. The tunnel was left intact. Check the DNS record and rerun.", 1)
     if routed.returncode:
-        die("Cloudflare tunnel is ready, but DNS routing failed: " + redact((routed.stderr or routed.stdout).strip())[:400] + ". The tunnel was left intact; resolve the DNS conflict and rerun.", 1)
+        die(f"Cloudflare could not route {args.host} to {tunnel_name}. Check for a conflicting DNS record or an incorrect account/zone. Resolve the issue in Cloudflare, then rerun to reuse the tunnel.", 1)
     args.cloudflare_tunnel_id = tid
     say(f"Cloudflare DNS route configured: https://{args.host}")
 
@@ -1372,6 +1355,67 @@ def create_or_update_venv(cfg: Path, src: Path, report: Report, os_meta: dict[st
             report.step("previous Python environment", True, "restored")
 
 
+def installer_config_updates(args: argparse.Namespace) -> dict[str, Any]:
+    updates: dict[str, Any] = {}
+    if args.settings_file:
+        settings = json.loads(Path(args.settings_file).expanduser().read_text(encoding="utf-8"))
+        if not isinstance(settings, dict):
+            raise ValueError("settings file must contain a JSON object")
+        allowed = {"port", "bind", "public_host", "display_name", "node_kind", "ingress", "discovery", "maintenance", "mesh_setup"}
+        if set(settings) - allowed:
+            raise ValueError("settings file contains unsupported fields; see docs/INSTALLER.md")
+        if "mesh_setup" in settings:
+            import mesh
+
+            parsed, errors = mesh.parse_settings({"schema_version": 1, "mesh": settings["mesh_setup"]})
+            if errors:
+                raise ValueError("mesh_setup: " + "; ".join(errors))
+            # The token reference stays in the owner's Mesh settings file, not in config.json.
+            settings["mesh_setup"] = {k: v for k, v in parsed["mesh"].items() if k not in {"token_ref", "package_version"}}
+        updates.update(settings)
+    if getattr(args, "private_connectivity", None) == "mesh":
+        updates.setdefault("mesh_setup", {})["enabled"] = True
+    if args.port:
+        updates["port"] = int(args.port)
+    return updates
+
+
+def preflight_install(cfg: Path, ident: Any, args: argparse.Namespace) -> None:
+    """Check local write targets before provisioning an account or DNS route."""
+    import tempfile
+
+    paths = [cfg]
+    if not (args.no_service or args.no_autostart):
+        service = service_manager(cfg, ident)
+        manager = service.detect()
+        if manager == "systemd-user":
+            paths.append(service.unit_path.parent)
+        elif manager == "launchd":
+            paths.append(service.plist_path.parent)
+    if args.cloudflare_oauth:
+        from config import ConfigStore, _deep_merge, validate
+
+        try:
+            errors = validate(_deep_merge(ConfigStore(ident).data, installer_config_updates(args)))
+            if errors:
+                raise ValueError("; ".join(errors))
+        except (OSError, ValueError, RuntimeError) as exc:
+            die(f"Loopback configuration preflight failed: {exc}", 2)
+        cert_dir = Path(ident.home) / ".cloudflared"
+        if cert_dir.is_symlink():
+            die(f"Refusing to provision into a linked Cloudflare directory: {cert_dir}", 2)
+        paths.append(cert_dir)
+    for path in paths:
+        try:
+            path.mkdir(parents=True, exist_ok=True)
+            if path == cfg and not WINDOWS:
+                os.chmod(path, 0o700)
+            with tempfile.TemporaryFile(dir=path):
+                pass
+        except OSError as exc:
+            die(f"Cannot write to {path}: {exc}. Check its owner and permissions, then rerun the installer.", 1)
+
+
 def cmd_install(args: argparse.Namespace) -> int:
     if args.stage2:
         return install_stage2(args)
@@ -1413,23 +1457,19 @@ def cmd_install(args: argparse.Namespace) -> int:
     say(f"  SSH aliases  {len(found['ssh_aliases'])} observed ({found['ssh_config']})")
     say("Existing routes remain externally owned. Installation does not replace them.")
     ask_install_questions(args, found)
-    try:
-        cfg.mkdir(parents=True, exist_ok=True)
-        if not cfg.is_dir() or not os.access(cfg, os.W_OK):
-            raise OSError("configuration directory is not writable")
-    except OSError as exc:
-        die(f"Cannot prepare Loopback's configuration directory {cfg}: {exc}. Fix its owner/permissions before Cloudflare provisioning.", 1)
-    if not (args.no_service or args.no_autostart):
-        service_check = service_manager(cfg, ident)
-        if service_check.detect() == "systemd-user":
-            try:
-                service_check.unit_path.parent.mkdir(parents=True, exist_ok=True)
-                if not os.access(service_check.unit_path.parent, os.W_OK):
-                    raise OSError("systemd user unit directory is not writable")
-            except OSError as exc:
-                die(f"Cannot prepare the systemd user service directory {service_check.unit_path.parent}: {exc}. Fix its owner/permissions before Cloudflare provisioning.", 1)
-    if args.ingress in ("cloudflare", "both") and args.cloudflare_oauth:
-        setup_cloudflare_oauth(args, Path(ident.home))
+    preflight_install(cfg, ident, args)
+    if args.cloudflare_oauth:
+        report.path = cfg / "install-report.json"
+        report.set("phase", "cloudflare-provisioning")
+        try:
+            setup_cloudflare_oauth(args, Path(ident.home))
+        except SystemExit:
+            report.step("Cloudflare provisioning", False, "See the terminal message for the retry instructions.")
+            report.set("ok", False)
+            report.save()
+            raise
+        report.step("Cloudflare provisioning", True, f"DNS route configured for {args.host}; checks pending")
+        report.save()
     if getattr(args, "tailscale_login", False):
         if not shutil.which("sudo") or not shutil.which("tailscale"):
             die("Tailscale enrollment needs sudo and an installed Tailscale client.", 2)
@@ -1438,9 +1478,6 @@ def cmd_install(args: argparse.Namespace) -> int:
             die("Tailscale enrollment did not complete. Rerun the installer to resume.", 1)
     prepare_optional_tools(args, report)
 
-    cfg.mkdir(parents=True, exist_ok=True)
-    if not WINDOWS:
-        os.chmod(cfg, 0o700)
     report.path = cfg / "install-report.json"
     report.step("config directory", True, str(cfg))
     previous = installed_version(cfg)
@@ -1603,8 +1640,9 @@ def apply_ingress(ctx: Any, args: argparse.Namespace, report: Report) -> None:
         else:
             token_file = str(Path(args.cloudflare_token_file).expanduser().resolve()) if args.cloudflare_token_file else None
             try:
+                previous_access = ctx.config.data["ingress"]["cloudflare"].get("access_policy") or "oauth"
                 im.apply_cloudflare(True, hostname=args.host, tunnel_id=args.cloudflare_tunnel_id,
-                                    token_file=token_file)
+                                    token_file=token_file, access_policy=previous_access)
                 # Hand the tunnel process over to the supervised gateway (it starts cloudflared itself).
                 try:
                     im.stop_cloudflare()
@@ -1612,7 +1650,7 @@ def apply_ingress(ctx: Any, args: argparse.Namespace, report: Report) -> None:
                     pass
                 report.step("cloudflare ingress", None, f"{args.host} configured, gateway health pending", level="warning")
             except Exception as exc:  # noqa: BLE001
-                report.step("cloudflare ingress", None, f"not applied: {exc}", level="warning",
+                report.step("cloudflare ingress", False, f"not applied: {exc}", level="warning",
                             fix="check the tunnel in the dashboard (Ingress -> Cloudflare -> Diagnostics)")
 
 
@@ -1655,28 +1693,44 @@ def print_recovery(cfg: Path) -> None:
     say(f"  config + backups:      {cfg}")
 
 
-def ingress_readiness(ctx: Any, args: argparse.Namespace, report: Report) -> dict[str, str]:
+def ingress_readiness(ctx: Any, args: argparse.Namespace, report: Report,
+                      local_version: str | None) -> tuple[dict[str, str], list[str]]:
     """Verify each configured origin independently, including a requested but deferred provider."""
     requested = {"cloudflare", "tailscale"} if args.ingress == "both" else {args.ingress}
     requested.discard("local")
     requested.discard(None)
-    results = {key: "UNKNOWN" for key in sorted(requested)}
+    failed_providers = {step["name"].split()[0] for step in report.data["steps"]
+                        if step["name"].endswith(" ingress") and step["ok"] is False}
+    results = {key: "FAIL" if key in failed_providers else "UNKNOWN" for key in sorted(requested)}
+    verified = []
     for authority in ctx.config.public_authorities():
-        status, _, _ = http(f"https://{authority}/healthz", timeout=10, follow=False)
-        report.step(f"public health https://{authority}", status == 200 if status else None,
-                    f"HTTP {status}" if status else "unreachable from this device", level="warning",
-                    fix="DNS/tunnel can take a minute. Check the dashboard (Ingress).")
+        status, _, body = http(f"https://{authority}/healthz", timeout=10, follow=False)
+        try:
+            payload = json.loads(body)
+        except (ValueError, TypeError):
+            payload = None
+        healthy = (status == 200 and isinstance(payload, dict) and payload.get("ok") is True
+                   and payload.get("service") == "loopback" and bool(local_version)
+                   and payload.get("version") == local_version)
+        detail = f"HTTP {status}" if status else "unreachable from this device"
+        if status == 200 and not healthy:
+            detail += "; response does not match local Loopback health"
+        report.step(f"public health https://{authority}", healthy if status else None, detail,
+                    level="warning", fix="Check DNS and tunnel routing in the dashboard (Ingress).")
         discovery = report_public_oauth(report, authority)
         provider = ctx.config.dashboard_endpoint(authority)["provider"].lower().split()[0]
         if provider in requested:
-            # An already active route must not certify a failed change to another endpoint.
             desired = args.host if provider != "tailscale" else None
             if desired and desired.lower().rstrip(".") != authority:
                 continue
             if provider == "tailscale" and args.tailscale_mode != ctx.config.data["ingress"]["tailscale"]["mode"]:
                 continue
-        results[provider] = "UNKNOWN" if not status else "PASS" if status == 200 and discovery else "FAIL"
-    return results
+            if provider in failed_providers:
+                continue
+        results[provider] = "UNKNOWN" if not status else "PASS" if healthy and discovery else "FAIL"
+        if healthy and discovery:
+            verified.append(authority)
+    return results, verified
 
 
 def install_stage2(args: argparse.Namespace) -> int:
@@ -1694,27 +1748,7 @@ def install_stage2(args: argparse.Namespace) -> int:
     migrated = bool(ctx.config.data.get("_migrated_from"))
     report.step("configuration", True, "migrated from v3 config.env" if migrated else "config.json")
     try:
-        updates: dict[str, Any] = {}
-        if args.settings_file:
-            settings = json.loads(Path(args.settings_file).expanduser().read_text(encoding="utf-8"))
-            if not isinstance(settings, dict):
-                raise ValueError("settings file must contain a JSON object")
-            allowed = {"port", "bind", "public_host", "display_name", "node_kind", "ingress", "discovery", "maintenance", "mesh_setup"}
-            if set(settings) - allowed:
-                raise ValueError("settings file contains unsupported fields; see docs/INSTALLER.md")
-            if "mesh_setup" in settings:
-                import mesh
-
-                parsed, errors = mesh.parse_settings({"schema_version": 1, "mesh": settings["mesh_setup"]})
-                if errors:
-                    raise ValueError("mesh_setup: " + "; ".join(errors))
-                # The token reference stays in the owner's Mesh settings file, not in config.json.
-                settings["mesh_setup"] = {k: v for k, v in parsed["mesh"].items() if k not in {"token_ref", "package_version"}}
-            updates.update(settings)
-        if getattr(args, "private_connectivity", None) == "mesh":
-            updates.setdefault("mesh_setup", {})["enabled"] = True
-        if args.port:
-            updates["port"] = int(args.port)
+        updates = installer_config_updates(args)
         ctx.config.save(updates, actor="installer")
         ctx.refresh_auth_urls()
         report.step("config.json", True, f"port={ctx.config.port}")
@@ -1774,7 +1808,7 @@ def install_stage2(args: argparse.Namespace) -> int:
     res = verify_mcp(ctx.auth, port)
     report.step("MCP initialize", res.get("ok"), res.get("detail") or f"{(res.get('server') or {}).get('name', '')} protocol={res.get('protocol')}",
                 fix="loopback logs; loopback doctor --deep")
-    routes = ingress_readiness(ctx, args, report)
+    routes, verified_authorities = ingress_readiness(ctx, args, report, health.get("version"))
     report.set("readiness", {"local": "PASS" if res.get("ok") else "FAIL", "ingress_and_discovery": routes,
                              "client_authorization": "UNKNOWN"})
     code = ctx.auth.create_enrollment(600)
@@ -1795,7 +1829,7 @@ def install_stage2(args: argparse.Namespace) -> int:
         say(f"  {name} health and OAuth discovery  {verdict}")
     say("  Client OAuth authorization  UNKNOWN until a client completes enrollment")
     say(f"  MCP endpoint (local): http://127.0.0.1:{port}/mcp")
-    for host in ctx.config.public_authorities():
+    for host in verified_authorities:
         say(f"  MCP endpoint (ingress): https://{host}/mcp")
         say(f"  Dashboard (ingress):    https://{host}/admin")
     say(f"  Dashboard:            http://127.0.0.1:{port}/admin")
@@ -1848,9 +1882,11 @@ def post_upgrade_checks(cfg: Path, new_version: str, report: Report, timeout: fl
     if not report.step("health", bool(health), f"version {health.get('version') if health else 'n/a'}"):
         failures.append("gateway did not answer /healthz")
         return failures
-    if health.get("version") and health.get("version") != new_version:
-        report.step("health version", False, f"expected {new_version}, got {health.get('version')}")
-        failures.append("old version still running")
+    if not version_matches(health, new_version):
+        actual = health.get("version") or "unknown"
+        report.step("health version", False, f"expected {new_version}, got {actual}")
+        failures.append(f"health check did not identify the upgraded version {new_version}")
+        return failures
     status, _, _ = http(f"http://127.0.0.1:{port}/admin/login", timeout=5)
     if not report.step("dashboard login page", status == 200, f"HTTP {status}"):
         failures.append(f"/admin/login returned {status}")

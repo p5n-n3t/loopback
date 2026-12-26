@@ -56,7 +56,7 @@ have(){ command -v "$1" >/dev/null 2>&1; }
 
 # ------------------------------------------------------------------ arguments
 ARGS=("$@")
-YES=0; [ "${LOOPBACK_INSTALL_YES:-0}" = 1 ] && YES=1; NONINTERACTIVE=0; ALLOW_ROOT=0; INGRESS=""; HAS_SOURCE=0
+YES=0; [ "${LOOPBACK_INSTALL_YES:-0}" = 1 ] && YES=1; NONINTERACTIVE=0; ALLOW_ROOT=0; INGRESS=""; HAS_SOURCE=0; CLOUDFLARE_OAUTH=0
 i=0
 while [ $i -lt ${#ARGS[@]} ]; do
   a="${ARGS[$i]}"
@@ -64,6 +64,7 @@ while [ $i -lt ${#ARGS[@]} ]; do
     -y|--yes) YES=1 ;;
     --non-interactive) NONINTERACTIVE=1 ;;
     --allow-root) ALLOW_ROOT=1 ;;
+    --cloudflare-oauth) CLOUDFLARE_OAUTH=1 ;;
     --ingress) i=$((i+1)); INGRESS="${ARGS[$i]:-}"; [ -n "$INGRESS" ] || usage_error "--ingress needs a value" ;;
     --ingress=*) INGRESS="${a#*=}"; [ -n "$INGRESS" ] || usage_error "--ingress needs a value" ;;
     --source|--source=*) HAS_SOURCE=1 ;;
@@ -92,6 +93,10 @@ fi
 if [ "$NONINTERACTIVE" = 1 ]; then
   exec 3</dev/null
   TTY_FD=3
+fi
+
+if [ "$CLOUDFLARE_OAUTH" = 1 ] && [ "$NONINTERACTIVE" = 1 ]; then
+  usage_error "Cloudflare browser OAuth needs an interactive terminal. Supply an existing tunnel ID, config, or token file for unattended setup."
 fi
 
 ask(){ # ask "question" -> 0 for yes
@@ -340,6 +345,9 @@ install_apt_provider(){
 }
 
 install_cloudflared(){
+  if [ -f "$HOME/.local/bin/cloudflared" ] && [ -x "$HOME/.local/bin/cloudflared" ]; then
+    export PATH="$PATH:$HOME/.local/bin"
+  fi
   have cloudflared && { ok "cloudflared present"; return 0; }
   if [ "$OS" = Darwin ]; then
     have brew && pkg_install cloudflared && have cloudflared && return 0

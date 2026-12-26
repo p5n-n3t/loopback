@@ -62,10 +62,21 @@ browser OAuth flow and route the requested host in one pass:
 ./install.sh --ingress cloudflare --host loopbackora1.ziopsyop.tech --cloudflare-oauth
 ```
 
-If there is no usable `~/.cloudflared/cert.pem`, the installer runs
-`cloudflared tunnel login`, waits for browser authorization, creates a tunnel
-named after the hostname's first label, and runs `cloudflared tunnel route
-dns`. Cloudflare's certificate and the new tunnel credential remain in
+The installer checks local configuration and write access before provisioning.
+If `~/.cloudflared/cert.pem` is missing, the installer runs
+`cloudflared tunnel login` and waits for browser authorization. On an SSH
+session with a terminal, open the URL printed by `cloudflared` on a separate
+device and select the zone that owns the requested hostname. If an existing
+certificate fails authentication or belongs to another account, move it to a
+private location and rerun to authorize again.
+
+The installer creates a tunnel named after the hostname's first label.
+On retry, it reuses the existing named tunnel when the matching local
+credential is available. If the hostname already has a conflicting record,
+review that record in the Cloudflare dashboard and rerun after resolving the
+conflict. If the existing tunnel has no local credentials, restore the
+matching credentials or choose a different hostname. The certificate and
+tunnel credential remain in
 `~/.cloudflared`; Loopback stores only the tunnel ID and generated YAML path in
 its config. The flow requires an interactive terminal. Non-interactive
 installs must supply an existing tunnel ID, token file, or YAML file. Existing
@@ -75,10 +86,11 @@ The `cert.pem` created by Cloudflare OAuth is an account credential. Keep it
 private; the installer restricts the certificate and tunnel credentials to the
 owning user.
 
-After installation, the MCP, health, and dashboard URLs all use the same
-configured hostname. For this example they are `https://loopbackora1.ziopsyop.tech/mcp`,
-`https://loopbackora1.ziopsyop.tech/healthz`, and
-`https://loopbackora1.ziopsyop.tech/admin`.
+The installer prints the public MCP and dashboard URLs after public
+`/healthz` identifies the installed Loopback version and the public OAuth
+challenge and discovery checks pass. Check `loopback report` if DNS or the
+connector is still coming online. Client authorization remains unknown until
+a client completes enrollment.
 
 ```bash
 loopback install --ingress cloudflare --cloudflare-token-file /path/to/token

@@ -79,6 +79,88 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(result['tailscale']['routes'], 'unavailable')
 
 
+class CloudflareProvisioningTests(unittest.TestCase):
+    tunnel_id = "69f32d32-52f6-4320-b865-4af8922b01f5"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+        self.cert = self.home / ".cloudflared" / "cert.pem"
+        self.cert.parent.mkdir()
+        self.credentials = self.cert.parent / f"{self.tunnel_id}.json"
+        self.args = cli.build_parser().parse_args(["install", "--ingress", "cloudflare",
+                                                   "--host", "Demo.example.org", "--cloudflare-oauth", "--yes"])
+        self.rows = json.dumps([{"id": self.tunnel_id, "name": "demo"}])
+        self.command = mock.Mock()
+        for patch in (mock.patch("optional_tools.find_cloudflared", return_value="/fixture/cloudflared"),
+                      mock.patch.object(cli.sys.stdin, "isatty", return_value=True),
+                      mock.patch.object(cli.subprocess, "run", self.command),
+                      contextlib.redirect_stdout(io.StringIO()),
+                      contextlib.redirect_stderr(io.StringIO())):
+            self.enterContext(patch)
+
+    def ready_credentials(self):
+        self.cert.write_text("fixture account certificate")
+        self.credentials.write_text(json.dumps({"TunnelID": self.tunnel_id, "AccountTag": "fixture",
+                                                 "TunnelSecret": "fixture tunnel secret"}))
+
+    def test_interrupted_browser_login_does_not_create_a_tunnel_or_route(self):
+        self.command.side_effect = KeyboardInterrupt
+        with self.assertRaises(SystemExit) as failed:
+            cli.setup_cloudflare_oauth(self.args, self.home)
+        self.assertEqual(failed.exception.code, 1)
+        self.command.assert_called_once_with(["/fixture/cloudflared", "tunnel", "login"], check=False, timeout=600)
+        self.assertIsNone(self.args.cloudflare_tunnel_id)
+
+    def test_invalid_inventory_never_creates_or_routes(self):
+        self.ready_credentials()
+        self.command.return_value = subprocess.CompletedProcess([], 0, "not JSON")
+        with self.assertRaises(SystemExit):
+            cli.setup_cloudflare_oauth(self.args, self.home)
+        self.assertEqual(self.command.call_count, 1)
+        self.assertIn("list", self.command.call_args.args[0])
+
+    def test_first_authorization_creates_and_routes_and_conflict_retry_reuses(self):
+        commands = []
+        def cloudflared(argv, **kwargs):
+            if argv[2] == "login":
+                self.cert.write_text("fixture account certificate")
+                commands.append("login")
+                return subprocess.CompletedProcess(argv, 0)
+            self.assertEqual(argv[2:4], ["--origincert", str(self.cert)])
+            operation = argv[4]
+            commands.append(operation)
+            if operation == "list":
+                self.assertEqual(argv[5:], ["--output", "json", "--name", "demo"])
+                return subprocess.CompletedProcess(argv, 0, self.rows if self.credentials.exists() else "null")
+            if operation == "create":
+                self.assertEqual(argv[5:], ["demo"])
+                self.ready_credentials()
+                return subprocess.CompletedProcess(argv, 0)
+            self.assertEqual(argv[4:], ["route", "dns", "--overwrite-dns=false", self.tunnel_id, "demo.example.org"])
+            return subprocess.CompletedProcess(argv, int(commands.count("route") == 1))
+
+        self.command.side_effect = cloudflared
+        with self.assertRaises(SystemExit):
+            cli.setup_cloudflare_oauth(self.args, self.home)
+        self.assertIsNone(self.args.cloudflare_tunnel_id)
+        self.assertTrue(self.credentials.exists())
+        cli.setup_cloudflare_oauth(self.args, self.home)
+        self.assertEqual(self.args.cloudflare_tunnel_id, self.tunnel_id)
+        self.assertEqual(commands, ["login", "list", "create", "list", "route", "list", "route"])
+        self.assertEqual(self.credentials.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.cert.stat().st_mode & 0o777, 0o600)
+
+    def test_name_conflict_without_local_credentials_never_creates_or_routes(self):
+        self.cert.write_text("fixture account certificate")
+        self.command.return_value = subprocess.CompletedProcess([], 0, self.rows)
+        with self.assertRaises(SystemExit):
+            cli.setup_cloudflare_oauth(self.args, self.home)
+        self.assertEqual(self.command.call_count, 1)
+        self.assertIn("list", self.command.call_args.args[0])
+
+
 class InstallerTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -145,7 +227,7 @@ class InstallerTests(unittest.TestCase):
     def test_interactive_both_imports_yaml_and_requires_separate_consent(self):
         args = cli.build_parser().parse_args(["install"])
         found = {"cloudflare_configs": ["/tmp/fixture.yaml"], "tailscale": {"state": "NeedsLogin"}}
-        answers = ["4", "2", "demo.example.org", "1", "", "2", "n", "y", "y", "y", "y", "n"]
+        answers = ["4", "2", "demo.example.org", "2", "", "2", "n", "y", "y", "y", "y", "n"]
         with mock.patch.object(cli.sys.stdin, "isatty", return_value=True), \
                 mock.patch("builtins.input", side_effect=answers) as question, \
                 mock.patch("optional_tools.find_browser", return_value=None), \
@@ -159,6 +241,57 @@ class InstallerTests(unittest.TestCase):
         self.assertTrue(args.install_agent_browser)
         self.assertFalse(args.install_browser_engine)
         self.assertEqual(question.call_count, len(answers))
+
+    def test_unwritable_unit_directory_stops_before_oauth(self):
+        occupying_file = self.root / "not-a-directory"
+        occupying_file.touch()
+        service = mock.Mock(unit_path=occupying_file / "loopback.service")
+        service.detect.return_value = "systemd-user"
+        args = cli.build_parser().parse_args(["install", "--ingress", "cloudflare", "--cloudflare-oauth"])
+        with mock.patch.object(cli, "get_identity", return_value=self.ctx.identity), \
+                mock.patch.object(cli, "refuse_root"), mock.patch.object(cli, "ask_install_questions"), \
+                mock.patch.object(cli, "setup_cloudflare_oauth") as provision, \
+                mock.patch.object(cli, "service_manager", return_value=service), \
+                mock.patch("install_discovery.inventory", return_value={"ssh_aliases": [], "cloudflare_configs": [],
+                                                                       "binaries": {}, "tailscale": {"state": "unknown",
+                                                                       "routes": "unknown"}, "ssh_config": "not-found"}), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                cli.cmd_install(args)
+        provision.assert_not_called()
+
+    def test_upgrade_health_must_identify_the_new_version(self):
+        for health in ({"ok": True}, {"version": "older"}):
+            with self.subTest(health=health), mock.patch.object(cli, "wait_health", return_value=health), \
+                    mock.patch.object(cli, "http") as http, mock.patch.object(cli, "helper_json") as helper:
+                report = cli.Report("upgrade", quiet=True)
+                failures = cli.post_upgrade_checks(self.root, "next", report)
+            self.assertEqual(failures, ["health check did not identify the upgraded version next"])
+            self.assertFalse(report.data["steps"][-1]["ok"])
+            http.assert_not_called()
+            helper.assert_not_called()
+
+    def test_public_failures_do_not_advertise_ingress_urls(self):
+        host = "fixture.example.org"
+        self.ctx.config.save({"ingress": {"cloudflare": {"enabled": True, "hostname": host,
+                                                        "token_file": str(self.root / "fixture.token")}}})
+        loopback_health = b'{"service":"loopback","ok":true,"version":"4.0.0"}'
+        for status, body, discovery, verdict in (
+            (0, b"", False, "UNKNOWN"),
+            (200, b"<html>wrong origin</html>", True, "FAIL"),
+            (200, loopback_health, False, "FAIL"),
+            (200, loopback_health, True, "PASS"),
+        ):
+            with self.subTest(verdict=verdict, HTTP=status), \
+                    mock.patch.object(cli, "http", return_value=(status, {}, body)), \
+                    mock.patch.object(cli, "report_public_oauth", return_value=discovery):
+                rc, output = self.install(["--ingress", "cloudflare", "--host", host])
+            self.assertEqual(rc, 0, output)
+            self.assertEqual(f"https://{host}/mcp" in output, verdict == "PASS")
+            self.assertEqual(f"https://{host}/admin" in output, verdict == "PASS")
+            report = json.loads((self.root / "install-report.json").read_text())
+            self.assertEqual(report["readiness"]["ingress_and_discovery"]["cloudflare"], verdict)
+            self.assertEqual(report["readiness"]["client_authorization"], "UNKNOWN")
 
     def test_deferred_tunnel_never_advertises_an_unconfigured_host(self):
         with mock.patch.object(cli, "http", side_effect=AssertionError("should not probe")):

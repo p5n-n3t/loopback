@@ -57,7 +57,7 @@ class InstallStage2TimeoutTests(unittest.TestCase):
                     mock.patch.object(cli, "wait_health", return_value={"version": "4.0.1"}) as wait, \
                     mock.patch.object(cli, "builtin_doctor", return_value=[]), \
                     mock.patch.object(cli, "verify_mcp", return_value={"ok": True}), \
-                    mock.patch.object(cli, "ingress_readiness", return_value={}), \
+                    mock.patch.object(cli, "ingress_readiness", return_value=({}, [])), \
                     mock.patch.object(cli, "http", side_effect=AssertionError("unexpected network")), \
                     mock.patch.object(cli, "print_recovery"), \
                     contextlib.redirect_stdout(io.StringIO()):

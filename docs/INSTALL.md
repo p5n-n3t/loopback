@@ -60,7 +60,7 @@ it):
 |---|---|
 | `--non-interactive` | No prompts; requires the other flags needed to fully configure ingress/profile up front. |
 | `--ingress {local,tailscale,cloudflare,ngrok,both}` | Ingress to configure immediately. |
-| `--host`, `--port` | Override the listen address. |
+| `--host`, `--port` | Set the public ingress hostname and the local listener port, respectively. |
 | `--tailscale-mode {serve,funnel}` | See [TAILSCALE.md](TAILSCALE.md). |
 | `--cloudflare-oauth` | Sign in through Cloudflare browser OAuth, create a named tunnel, and route `--host` (interactive terminal required). |
 | `--cloudflare-token-file`, `--cloudflare-tunnel-id` | See [CLOUDFLARE.md](CLOUDFLARE.md). |

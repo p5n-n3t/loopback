@@ -66,6 +66,33 @@ def inventory(home: Path) -> dict[str, Any]:
     return result
 
 
+def cloudflare_tunnel_id(prefix: list[str], name: str) -> str | None:
+    """Return the unique active tunnel ID after a successful inventory."""
+    try:
+        result = subprocess.run([*prefix, "list", "--output", "json", "--name", name], stdin=subprocess.DEVNULL,
+                                capture_output=True, timeout=30, text=True)
+    except (OSError, subprocess.TimeoutExpired, KeyboardInterrupt):
+        raise ValueError("Cloudflare tunnel listing was unavailable or interrupted.") from None
+    if result.returncode:
+        raise ValueError("Cloudflare tunnel listing failed.")
+    try:
+        rows = json.loads(result.stdout)
+    except (ValueError, TypeError):
+        raise ValueError("Cloudflare returned an invalid tunnel inventory.") from None
+    if rows is None:  # cloudflared serializes its empty Go slice as JSON null.
+        return None
+    if not isinstance(rows, list) or any(not isinstance(row, dict) or not isinstance(row.get("name"), str)
+                                         for row in rows):
+        raise ValueError("Cloudflare returned an invalid tunnel inventory.")
+    matches = [row.get("id") for row in rows if row["name"] == name]
+    if not matches:
+        return None
+    if len(matches) != 1 or not isinstance(matches[0], str) or not re.fullmatch(
+            r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", matches[0], re.I):
+        raise ValueError(f"Cloudflare returned an ambiguous or invalid ID for tunnel {name}.")
+    return matches[0].lower()
+
+
 def verify_cloudflare_config(path: Path, host: str, port: int) -> None:
     """Delegate YAML and route matching to cloudflared without launching a tunnel."""
     if not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
