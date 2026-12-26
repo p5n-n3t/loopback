@@ -7,6 +7,7 @@ import time
 from typing import Any
 from urllib.parse import urlsplit
 
+from fleet import is_self_route
 from machine_identity import normalize_address, route_binding
 from policy import PROFILES, PolicyError, canonical_profile
 from scan import identity_tokens, is_excluded
@@ -160,6 +161,8 @@ def recommend_routes(ctx: Any, machine_id: str, command: str, cwd: str | None = 
         elif kind == "node":
             try:
                 ctx.policy.check_tool("node_call")
+                if is_self_route(ctx.config.data, record["url"]):
+                    reason = "node endpoint points back to this gateway"
                 if hasattr(ctx.fleet, "get"):
                     current, _ = ctx.fleet.get(name)
                     if route_binding("node", current) != binding:

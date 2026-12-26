@@ -27,6 +27,10 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from machine_identity import route_binding
+from route_correlation import correlate
+from target_exclusions import ssh_exclusion
+
 MCP_HINT = re.compile(r"mcp|loopback|rotoxy|gateway", re.I)
 OLD_WORKER = "Worker is older than the controller; install or update it from Fleet to enable discovery"
 
@@ -47,9 +51,12 @@ def classify_host(target: str, raw: dict[str, Any], *, gateway_port: int | None 
     for r in ts.get("routes") or []:
         target_url = str(r.get("target") or "")
         port = None
+        host_local = False
         try:
             parsed = urlsplit(target_url)
-            port = parsed.port
+            if parsed.scheme in {"http", "https"}:
+                port = parsed.port or (443 if parsed.scheme == "https" else 80)
+                host_local = parsed.hostname in {"localhost", "127.0.0.1", "::1"}
         except ValueError:
             pass
         https_port = None
@@ -61,10 +68,11 @@ def classify_host(target: str, raw: dict[str, Any], *, gateway_port: int | None 
                 https_port = None
         owner = "unknown"
         owned_by = None
-        if port is not None and port in by_port and by_port[port].get("exposure", "").startswith("tailscale") and \
+        if host_local and port in by_port and by_port[port].get("exposure", "").startswith("tailscale") and \
                 (by_port[port].get("https_port") or 443) == https_port and by_port[port].get("tailscale_owned"):
             owner, owned_by = "managed", by_port[port]["name"]
-        elif target == "local" and gateway_port and port == gateway_port and (ingress.get("tailscale") or {}).get("enabled"):
+        elif host_local and target == "local" and gateway_port == port and (ingress.get("tailscale") or {}).get("enabled") \
+                and (ingress["tailscale"].get("https_port") or 443) == https_port:
             owner, owned_by = "managed", "controller"
         elif target_url:
             owner = "external"
@@ -76,7 +84,7 @@ def classify_host(target: str, raw: dict[str, Any], *, gateway_port: int | None 
             "hostname": hp.rsplit(":", 1)[0] if ":" in hp else (dns or hp), "port": https_port,
             "path": r.get("path"), "target": target_url or None, "target_port": port,
             "owner": owner, "owned_by": owned_by, "foreground": bool(r.get("foreground")),
-            "kind": "mcp-gateway" if (r.get("path") or "").rstrip("/").endswith("/mcp") or (port in by_port) else "route",
+            "kind": "mcp-gateway" if (r.get("path") or "").rstrip("/").endswith("/mcp") or (host_local and port in by_port) else "route",
             "note": "Existing route. Loopback shows it and never changes it." if owner == "external" else None,
         })
     cf = raw.get("cloudflared") or {}
@@ -86,7 +94,7 @@ def classify_host(target: str, raw: dict[str, Any], *, gateway_port: int | None 
         if p.get("pid") in tunnel_pids:
             owner = "managed"
             owned_by = next((b["name"] for b in bindings if b.get("tunnel_pid") == p.get("pid")), None)
-        elif target == "local" and (ingress.get("cloudflare") or {}).get("enabled") and ingress.get("cloudflare_pid") == p.get("pid"):
+        elif target == "local" and (ingress.get("cloudflare") or {}).get("enabled") and p.get("pid") and ingress.get("cloudflare_pid") == p["pid"]:
             owner, owned_by = "managed", "controller"
         hostnames = [i["hostname"] for i in p.get("ingress") or [] if "hostname" in i]
         services = [i["service"] for i in p.get("ingress") or [] if "service" in i]
@@ -166,24 +174,51 @@ class DiscoveryService:
 
     # ------------------------------------------------------------------ collection
     def _collect(self, target: str) -> dict[str, Any]:
-        from target_exclusions import ssh_exclusion
-
         if ssh_exclusion(self.ctx, target):
             return self._excluded_host(target)
+        binding = self._target_binding(target)
         previous = self.hosts.get(target)
         try:
             raw = self.ctx.workers.call(target, {"action": "discover"}, timeout=20)
             gateway_port = int(self.ctx.config.data.get("port") or 2026) if target == "local" else None
-            return classify_host(target, raw, gateway_port=gateway_port, controller_ingress=self._controller_ingress() if target == "local" else None)
+            return {**classify_host(target, raw, gateway_port=gateway_port,
+                                    controller_ingress=self._controller_ingress() if target == "local" else None),
+                    "_route_binding": binding}
         except Exception as exc:  # noqa: BLE001 - SSH output is never echoed
             message = str(exc)
             error = OLD_WORKER if "Unknown binding action" in message or "Invalid binding name" in message else "Host unreachable; check SSH and worker setup"
             if "not installed" in message:
                 error = "Worker is not installed on this host; discovery needs the worker"
-            stale = copy.deepcopy(previous) if previous and previous.get("observed_at") else None  # only a real inventory counts
+            stale = previous if previous and previous.get("observed_at") and previous.get("_route_binding") == binding else None
             return {"target": target, "status": "unreachable", "error": error, "observed_at": (stale or {}).get("observed_at"),
                     "routes": (stale or {}).get("routes", []), "listeners": (stale or {}).get("listeners", []),
-                    "bindings": (stale or {}).get("bindings", []), "partial": True, "last_known": bool(stale)}
+                    "bindings": (stale or {}).get("bindings", []), "partial": True, "last_known": bool(stale),
+                    "_route_binding": binding}
+
+    def _target_binding(self, target: str) -> str | None:
+        lookup = getattr(getattr(self.ctx, "ssh", None), "get", None)
+        if target == "local" or lookup is None:
+            return None
+        try:
+            return route_binding("ssh", lookup(target))
+        except KeyError:
+            return None
+
+    def _visible(self, hosts: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+        excluded = set(self.excluded_targets())
+        visible = []
+        for name in sorted(set(hosts) | excluded, key=lambda k: (k != "local", k)):
+            if name in excluded or ssh_exclusion(self.ctx, name):
+                visible.append(self._excluded_host(name))
+                continue
+            host = hosts[name]
+            if host.get("status") != "excluded" and host.pop("_route_binding", None) == self._target_binding(name):
+                visible.append(host)
+        return visible
+
+    def _catalog_for(self, hosts: list[dict[str, Any]]) -> dict[str, Any]:
+        mappings = ((self.ctx.config.data.get("discovery") or {}).get("cloudflare") or {}).get("host_mappings") or {}
+        return correlate(self.provider_catalog, hosts, mappings)
 
     @staticmethod
     def _excluded_host(target: str) -> dict[str, Any]:
@@ -194,7 +229,6 @@ class DiscoveryService:
         self.cloudflare.config = self.ctx.config.data
         self.provider_catalog = self.cloudflare.refresh()
         excluded = set(self.excluded_targets())
-        from target_exclusions import ssh_exclusion
 
         known = self.targets()
         blocked = {t for t in known if ssh_exclusion(self.ctx, t)}
@@ -205,9 +239,6 @@ class DiscoveryService:
                 results[host["target"]] = host
         for name in sorted(excluded | blocked):
             results[name] = self._excluded_host(name)
-        from route_correlation import correlate
-        mappings = ((self.ctx.config.data.get("discovery") or {}).get("cloudflare") or {}).get("host_mappings") or {}
-        self.provider_catalog = correlate(self.provider_catalog, list(results.values()), mappings)
         with self._lock:
             self.hosts = results
             self.generated_at = time.time()
@@ -221,12 +252,9 @@ class DiscoveryService:
             generated_at = self.generated_at
         if snapshot is None:
             return self.refresh()
-        from target_exclusions import ssh_exclusion
-
-        hosts = [self._excluded_host(k) if ssh_exclusion(self.ctx, k) else snapshot[k]
-                 for k in sorted(snapshot, key=lambda k: (k != "local", k))]
+        hosts = self._visible(snapshot)
         return {"generated_at": generated_at, "cache_seconds": self.cache_seconds, "hosts": hosts,
-                "cloudflare_catalog": copy.deepcopy(self.provider_catalog),
+                "cloudflare_catalog": self._catalog_for(hosts),
                 "excluded_targets": self.excluded_targets(),
                 "summary": {"hosts": len(hosts), "reachable": sum(1 for h in hosts if h["status"] == "ok"),
                             "routes": sum(len(h.get("routes") or []) for h in hosts),
@@ -240,11 +268,8 @@ class DiscoveryService:
         with self._lock:
             hosts = copy.deepcopy(self.hosts)
             generated_at = self.generated_at
-        from target_exclusions import ssh_exclusion
-
-        visible = [self._excluded_host(k) if ssh_exclusion(self.ctx, k) else hosts[k]
-                   for k in sorted(hosts, key=lambda k: (k != "local", k))]
-        return {"generated_at": generated_at, "cloudflare_catalog": copy.deepcopy(self.provider_catalog), "hosts": visible}
+        visible = self._visible(hosts)
+        return {"generated_at": generated_at, "cloudflare_catalog": self._catalog_for(visible), "hosts": visible}
 
 
 def routes(ctx: Any) -> list[Route]:
@@ -272,7 +297,7 @@ def routes(ctx: Any) -> list[Route]:
             body = await request.json()
             target, url = body.get("target"), body.get("url")
             svc = ctx.discovery
-            if target not in svc.targets() or target in svc.excluded_targets():
+            if target not in svc.targets() or target in svc.excluded_targets() or ssh_exclusion(ctx, target):
                 raise ValueError("Select a registered, non-excluded target")
             result = await asyncio.to_thread(ctx.workers.call, target, {"action": "discover_verify", "url": url}, timeout=20)
             ctx.audit.record("discovery.verify", result.get("state", "unverified"), target=target)

@@ -33,8 +33,6 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-from mcp import ClientSession
-from mcp.client.streamable_http import streamable_http_client
 from mcp.server import MCPServer
 from mcp.server.mcpserver import Image
 from mcp.server.mcpserver.exceptions import ToolError
@@ -758,8 +756,10 @@ def route_recommend(machine_id: str, command: str, cwd: str | None = None, route
 def node_list() -> list[dict[str, Any]]:
     """List the local gateway and registered remote Loopback nodes (MCP transport). Credentials are never returned."""
     POLICY.check_fleet()
+    from topology import safe_url
+
     return [{"name": "local", "url": f"http://127.0.0.1:{CTX.config.port}/mcp", "enabled": True, "transport": "local"}] + [
-        {**n, "transport": "mcp"} for n in FLEET.list()]
+        {**n, "url": safe_url(n.get("url")), "transport": "mcp"} for n in FLEET.list()]
 
 
 @mcp.tool(title="Call tool on Loopback node", annotations=MUTATE)
@@ -769,8 +769,12 @@ async def node_call(node: str, tool: str, arguments: dict[str, Any] | None = Non
     """Invoke an MCP tool on a registered remote Loopback node. The node enforces its own policy."""
     POLICY.check_fleet()
     POLICY.check_tool("node_call")
+    from fleet import NODE_DISPATCH_TOOLS, call_remote_tool, is_self_route
+
     if node == "local":
         raise ValueError("node_call is for remote nodes; call local tools directly")
+    if tool in NODE_DISPATCH_TOOLS:
+        raise PolicyError("node calls cannot dispatch through another Loopback node")
     info, token = FLEET.get(node)
     from route_selection import node_exclusion
 
@@ -778,6 +782,8 @@ async def node_call(node: str, tool: str, arguments: dict[str, Any] | None = Non
         raise PolicyError("node excluded by current discovery policy")
     if not info.get("enabled", True):
         raise PolicyError("node is disabled")
+    if is_self_route(CTX.config.data, info["url"]):
+        raise PolicyError("node endpoint points back to this gateway")
     if tool in {"execute", "job_start"}:
         from machine_identity import route_binding
 
@@ -792,16 +798,9 @@ async def node_call(node: str, tool: str, arguments: dict[str, Any] | None = Non
         # Approval from this gateway is distinct from any remote approval.
         POLICY.check_command(command, approval_id=gateway_approval_id, target=node, cwd=cwd,
                              principal_key=_owner_key() + ":" + route_binding("node", info), principal=_principal_name())
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    limit = max(5, min(int(timeout or default_timeout()), 3600))
-    async with httpx.AsyncClient(headers=headers, timeout=limit) as client:
-        async with streamable_http_client(str(info["url"]), http_client=client) as (read_stream, write_stream):
-            async with ClientSession(read_stream, write_stream) as session:
-                await session.initialize()
-                result = await session.call_tool(tool, arguments or {})
-                payload = result.model_dump(by_alias=True, exclude_none=True) if hasattr(result, "model_dump") else {"result": str(result)}
-                payload["target"] = node
-                return payload
+    payload = await call_remote_tool(info["url"], token, tool, arguments or {}, timeout or default_timeout())
+    payload["target"] = node
+    return payload
 
 
 @mcp.tool(title="Read file on Loopback node", annotations=READ)

@@ -68,12 +68,13 @@ def safe_url(url: str) -> str:
     """Strip userinfo, query and fragment from a URL so it can be displayed."""
     try:
         parts = urlsplit(str(url or ""))
+        port = parts.port
     except ValueError:
         return ""
     host = parts.hostname or ""
     if ":" in host:
         host = f"[{host}]"
-    netloc = host + (f":{parts.port}" if parts.port else "")
+    netloc = host + (f":{port}" if port else "")
     return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
@@ -828,14 +829,24 @@ class TopologyBuilder:
         The node's bearer token is sent but never returned or logged.
         """
         import httpx
+        from fleet import is_self_route
 
         node, token = self.ctx.fleet.get(name)
         from route_selection import node_exclusion
 
-        if node_exclusion(self.ctx, name, node) or not node.get("enabled", True):
-            return {"status": "excluded", "checked_at": time.time(), "latency_ms": None,
-                    "error": "Node disabled or excluded by current discovery policy", "remote": {}}
         url = str(node.get("url") or "")
+        binding = route_binding("node", node)
+        refusal = None
+        if node_exclusion(self.ctx, name, node) or not node.get("enabled", True):
+            refusal = "Node disabled or excluded by current discovery policy"
+        elif is_self_route(self.ctx.config.data, url):
+            refusal = "Node endpoint points back to this gateway"
+        if refusal:
+            result = {"status": "excluded", "checked_at": time.time(), "latency_ms": None,
+                      "error": refusal, "remote": {}, "route_binding": binding}
+            if store:
+                self.store_results({f"gateway->node:{name}": result})
+            return result
         headers = {"Accept": "application/json, text/event-stream", "Content-Type": "application/json",
                    "MCP-Protocol-Version": MCP_PROTOCOL_VERSION, "User-Agent": f"loopback-gateway/{self.ctx.version}"}
         if token:
@@ -844,12 +855,12 @@ class TopologyBuilder:
                 "params": {"protocolVersion": MCP_PROTOCOL_VERSION, "capabilities": {},
                            "clientInfo": {"name": "loopback-gateway-probe", "version": self.ctx.version or "4"}}}
         result: dict[str, Any] = {"status": "error", "latency_ms": None, "error": None, "checked_at": None,
-                                  "route_binding": route_binding("node", node), "can_execute": None,
+                                  "route_binding": binding, "can_execute": None,
                                   "remote": {"url": safe_url(url)}}
         started = time.monotonic()
         try:
             async with asyncio.timeout(timeout), httpx.AsyncClient(timeout=httpx.Timeout(timeout, connect=min(5.0, timeout)),
-                                         follow_redirects=False) as client:
+                                         follow_redirects=False, trust_env=False) as client:
                 info: dict[str, Any] | None = None
                 async with client.stream("POST", url, json=body, headers=headers) as resp:
                     status_code = resp.status_code
@@ -916,7 +927,7 @@ class TopologyBuilder:
         started = time.monotonic()
         res: dict[str, Any] = {"status": "error", "latency_ms": None, "error": None}
         try:
-            async with httpx.AsyncClient(timeout=3.0) as client:
+            async with httpx.AsyncClient(timeout=3.0, trust_env=False) as client:
                 resp = await client.get(f"http://127.0.0.1:{port}/healthz")
             res["latency_ms"] = int((time.monotonic() - started) * 1000)
             res["status"] = "healthy" if resp.status_code < 400 else "degraded"

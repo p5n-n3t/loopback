@@ -51,6 +51,14 @@ class ClassificationTests(unittest.TestCase):
         self.assertEqual(host["routes"][0]["target_port"], 3031)
         self.assertEqual(host["routes"][0]["kind"], "mcp-gateway")
 
+    def test_external_backend_reusing_managed_port_stays_external(self):
+        raw = snapshot(tailscale={"status": "ok", "routes": [
+            {"host_port": "example.ts.net:8443", "path": "/", "target": "http://another-host:3031"}
+        ]})
+        host = discovery.classify_host("local", raw)
+        self.assertEqual(host["routes"][0]["owner"], "external")
+        self.assertEqual(host["routes"][0]["kind"], "route")
+
     def test_https_listener_metadata_is_not_a_tcp_route(self):
         routes = node_agent.tailscale_routes({"TCP": {"443": {"HTTPS": True}, "8443": {"TCPForward": "127.0.0.1:3000"}}})
         self.assertEqual(len(routes), 1)
@@ -181,6 +189,26 @@ class ServiceTests(unittest.TestCase):
         self.assertTrue(ora1["last_known"])
         self.assertTrue(ora1["routes"], "last known routes are kept, not reported as none")
         self.assertNotIn("ssh:", str(inv))
+
+    def test_reassigned_ssh_alias_drops_old_inventory_and_correlation(self):
+        record = {"host": "192.0.2.1", "port": 22}
+        self.ctx.ssh = SimpleNamespace(get=lambda _: dict(record))
+        self.svc.inventory()
+        self.assertIn("ora1", [host["target"] for host in self.svc.cached()["hosts"]])
+        record["host"] = "192.0.2.2"
+        self.assertNotIn("ora1", [host["target"] for host in self.svc.cached()["hosts"]])
+        original = self.ctx.workers.call
+
+        def failed(target, payload, timeout=20):
+            if target == "ora1":
+                raise ValueError("Worker did not respond")
+            return original(target, payload, timeout)
+
+        self.ctx.workers.call = failed
+        host = next(item for item in self.svc.refresh()["hosts"] if item["target"] == "ora1")
+        self.assertEqual(host["status"], "unreachable")
+        self.assertFalse(host["last_known"])
+        self.assertEqual(host["routes"], [])
 
 
 class TopologyAndApiTests(unittest.TestCase):

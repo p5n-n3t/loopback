@@ -68,7 +68,7 @@ dashboard's Security → Approvals view, or re-issue the call with the
 | Tool | Summary |
 |---|---|
 | `node_list` | List registered Loopback nodes (no secrets). |
-| `node_call` | Invoke an arbitrary tool on a named node. |
+| `node_call` | Invoke a tool directly on a named node. |
 | `node_read_file` | Read a file on a named node. |
 | `node_execute` | Run a command on a named node (policy-gated on that node). |
 | `node_diagnostics` | Diagnostics for a named node. |

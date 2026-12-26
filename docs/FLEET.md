@@ -29,12 +29,17 @@ node list and the dashboard never return a node's token.
 From MCP, discover and call a node:
 
 1. `node_list` — enumerate registered nodes (no secrets).
-2. `node_call` — invoke an arbitrary tool on a named node.
+2. `node_call` — invoke a tool directly on a named node. Register the final
+   destination on the calling gateway. Node forwarding is single-hop.
 3. `node_read_file`, `node_execute`, `node_diagnostics` — ergonomic
    wrappers around the most common node operations.
 
 Do not fan a call out to every node unless the user explicitly asked for
 that; pick the one the user named.
+
+The dispatch timeout covers the remote MCP handshake and tool call. If the
+gateway reports a timeout after dispatch, check the remote outcome before
+retrying an operation that changes state.
 
 ## SSH targets
 
