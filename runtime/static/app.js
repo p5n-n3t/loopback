@@ -1353,13 +1353,18 @@ ${fld('Public hostname', 'f_hostname', inp('hostname', c.hostname, { ph: 'loopba
 ${fld('Tunnel ID', 'f_tunnel_id', inp('tunnel_id', '', { ph: cf.tunnel_id_prefix ? cf.tunnel_id_prefix + '… (unchanged)' : 'named tunnel UUID' }), 'Empty keeps the current tunnel. Credentials are never shown.')}
 ${fld('Tunnel token file', 'f_token_file', inp('token_file', c.token_file, { ph: '~/.cloudflared/token' }), 'Path only, for tunnels whose routes are configured in Cloudflare.')}
 <label class="check"><input type="checkbox" name="create_dns"> <span>Create a proxied DNS record if the hostname is unused</span></label>
-${fld('Active Cloudflare zone ID', 'f_dns_zone', inp('dns_zone', '', { id: 'f_dns_zone' }), 'For a named tunnel and Loopback OAuth. The gateway service needs LOOPBACK_CLOUDFLARE_DNS_TOKEN with DNS edit and zone read access.')}
+<button type="button" data-act="zones">Load authorized domains</button>
+${fld('Active domain', 'f_dns_zone', H`<select name="dns_zone" id="f_dns_zone"><option value="">Select a domain</option></select>`, 'For automatic DNS, supply cloudflare-dns.token with zone read and DNS edit permissions on the gateway.')}
 ${fld('Access policy', 'f_access_policy', H`<select id="f_access_policy" name="access_policy">${opt('oauth', c.access_policy || 'oauth', 'Loopback OAuth only')}${opt('cloudflare-access', c.access_policy, 'Cloudflare Access only')}${opt('both', c.access_policy, 'Cloudflare Access + Loopback OAuth')}</select>`)}
 <div class="row end"><button type="submit" class="primary">Save &amp; apply</button></div></form>`)}
 ${card('Diagnostics', raw('<div id="diag"><span class="spin"></span></div>'), { cls: 'c12', actions: H`<button class="sm" data-act="ing-diag" data-name="cloudflare">Re-run</button>` })}
 ${ngrokCard(ing, cfg)}
-${card('Other tunnel providers', H`<p>Cloudflare Quick Tunnels do not support SSE. Loopback does not offer them for MCP. Localtunnel cannot guarantee the requested subdomain. Tunnelto needs a reserved origin and streaming verification before managed support.</p><p class="muted">Use the named Cloudflare tunnel above for a persistent Cloudflare URL, or configure ngrok with a fixed account hostname.</p>`, 'c12')}</div>`);
+</div>`);
 diagInto('cloudflare');
+};
+A.zones = async t => {
+const menu = t.form.elements.dns_zone, zones = await post('/api/admin/ingress/cloudflare/zones');
+menu.replaceChildren(new Option(zones.length ? 'Select a domain' : 'No active domains',''), ...zones.map(z=>new Option(z.name,z.id)));
 };
 F.cloudflare = async (f, o) => {
 const hostname = (o.hostname || '').trim().toLowerCase().replace(/\.$/, '');
@@ -1367,7 +1372,7 @@ const body = { enabled: !!o.enabled, hostname: hostname || null, access_policy: 
 if (o.tunnel_id) body.tunnel_id = o.tunnel_id;
 if (body.enabled) {
 if (!hostname) throw new ApiError('Enter a public hostname.', 400);
-if (o.create_dns && !(o.dns_zone || '').trim()) throw new ApiError('Enter an active Cloudflare zone ID to create DNS.', 400);
+if (o.create_dns && !o.dns_zone) throw new ApiError('Load and select a domain to create DNS.', 400);
 if (!await confirmDo('Apply public hostname?', H`<p>Publish Loopback at <b>${hostname}</b> using Loopback OAuth.</p>
 ${o.create_dns ? H`<p>Allow Loopback to add a proxied CNAME in zone <code>${o.dns_zone.trim()}</code> if the hostname is unused.</p>` : ''}
 ${o.access_policy !== 'oauth' ? H`<p>Configure and verify the Cloudflare Access policy for this hostname in Cloudflare.</p>` : ''}`, 'Apply', false)) return;

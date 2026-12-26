@@ -65,7 +65,7 @@ def check_cloudflare(page, passed):
         enabled_check.click()
     cf_form.locator('input[name="hostname"]').fill("other.example.com")
     cf_form.locator("[type=submit]").click()
-    cancel(page, "Expose")
+    cancel(page, "Apply public hostname?")
     still = api(page, "config")
     assert still["ingress"]["cloudflare"] == saved["ingress"]["cloudflare"]
 

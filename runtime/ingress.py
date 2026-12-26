@@ -134,7 +134,7 @@ def http_health(url: str, timeout: float = 5.0) -> dict[str, Any]:
 
     started = time.monotonic()
     try:
-        resp = httpx.get(url, timeout=timeout, follow_redirects=False)
+        resp = httpx.get(url, timeout=timeout, follow_redirects=False, headers={"User-Agent": "Loopback-Health/1"})
         latency = int((time.monotonic() - started) * 1000)
         ok = 200 <= resp.status_code < 300
         return {"ok": ok, "status": resp.status_code, "latency_ms": latency,
@@ -924,7 +924,7 @@ class IngressManager(NgrokMixin):
             return {"ok": False, "error": "The hostname must resolve to Cloudflare's proxy."}
         url = f"https://{host}{CLOUDFLARE_PROBE_PATH}/{nonce}"
         try:
-            with httpx.stream("GET", url, timeout=4, follow_redirects=False, trust_env=False) as response:
+            with httpx.stream("GET", url, timeout=4, follow_redirects=False, trust_env=False, headers={"User-Agent": "Loopback-Health/1"}) as response:
                 if response.status_code != 200:
                     return {"ok": False, "error": f"Public verification returned HTTP {response.status_code}."}
                 body = b""
@@ -938,13 +938,19 @@ class IngressManager(NgrokMixin):
         except httpx.HTTPError:
             return {"ok": False, "error": "Public verification could not complete over HTTPS."}
 
-    @staticmethod
-    def _cloudflare_api(method: str, path: str, **params) -> Any:
+    def _cloudflare_api(self, method: str, path: str, **params) -> Any:
         import httpx
 
-        token = os.environ.get("LOOPBACK_CLOUDFLARE_DNS_TOKEN")
-        if not token:
-            raise IngressError("Set LOOPBACK_CLOUDFLARE_DNS_TOKEN in the gateway service environment to create a DNS route.")
+        # Keep the credential out of child process environments.
+        secret = self.cfg_dir / "cloudflare-dns.token"
+        try:
+            if secret.is_symlink() or not secret.is_file() or (os.name == "posix" and secret.stat().st_mode & 0o077):
+                raise ValueError
+            token = secret.read_text(encoding="ascii").strip()
+            if not token or not token.isprintable():
+                raise ValueError
+        except (ValueError, OSError):
+            raise IngressError("Provide a private cloudflare-dns.token file in the Loopback configuration directory (mode 600) with zone read and DNS edit access.") from None
         try:
             response = httpx.request(method, "https://api.cloudflare.com/client/v4" + path,
                                      headers={"Authorization": f"Bearer {token}"}, timeout=8,
@@ -956,6 +962,19 @@ class IngressManager(NgrokMixin):
         except (httpx.HTTPError, ValueError, AttributeError):
             pass
         raise IngressError(f"Cloudflare DNS {method} failed. Check the token permissions and active zone.")
+
+    def active_zones(self) -> list[dict[str, str]]:
+        zones = []
+        for page in range(1, 6):
+            batch = self._cloudflare_api("GET", "/zones", params={"status": "active", "per_page": 50, "page": page})
+            if not isinstance(batch, list):
+                raise IngressError("Malformed zone inventory.")
+            zones.extend({"id": z["id"], "name": z["name"]} for z in batch
+                         if isinstance(z, dict) and z.get("status") == "active" and not z.get("paused")
+                         and CLOUDFLARE_ID.fullmatch(str(z.get("id"))) and isinstance(z.get("name"), str))
+            if len(batch) < 50:
+                break
+        return zones
 
     def _prepare_cloudflare_dns(self, zone: str, host: str, tid: str) -> tuple[str, dict] | None:
         if not CLOUDFLARE_ID.fullmatch(zone):

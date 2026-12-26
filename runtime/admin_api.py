@@ -163,7 +163,7 @@ def routes(ctx: AppContext) -> list[Route]:
             "permissions": ctx.policy.effective_permissions("local"),
             "sandbox": ctx.sandbox.status(),
             "auth": ctx.auth.summary(legacy_enabled=ctx.legacy_mcp_token_enabled()),
-            "ingress": ingress_summary(ctx),
+            "ingress": await asyncio.to_thread(ingress_summary, ctx),
             "jobs": ctx.jobs.list() if ctx.jobs else [],
             "terminals": ctx.terminals.list() if ctx.terminals else [],
             "approvals": ctx.policy.pending(),

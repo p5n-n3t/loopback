@@ -45,12 +45,12 @@ def project_events(ctx, limit: int = 100) -> dict[str, Any]:
             if source == "gateway":
                 status = row.get("status")
                 tool = row.get("tool")
-                if status not in {"control_denied", "insufficient_scope", "policy_denied", "denied", "request_too_large", "quota_exceeded"} and tool not in {"security_control.pause", "security_control.resume"}:
+                if status not in {"control_denied", "insufficient_scope", "policy_denied", "denied", "request_too_large", "quota_exceeded"} and tool not in {"security_control.pause", "security_control.resume", "sandbox.change", "policy.change", "admin.ingress.cloudflare", "admin.node.add", "admin.node.delete"}:
                     continue
                 detail = row.get("detail")
                 control = _identifier(detail.get("control_id")) if isinstance(detail, dict) else None
                 operation = _identifier(tool)
-                decision = "deny" if status != "ok" else "pause" if tool.endswith(".pause") else "resume"
+                decision = "deny" if status != "ok" else "pause" if tool.endswith(".pause") else "resume" if tool.endswith(".resume") else "changed"
                 reason = _identifier(status)
             elif source == "authentication":
                 operation = _identifier(row.get("event"))

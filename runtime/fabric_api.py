@@ -329,6 +329,11 @@ def routes(ctx: Any) -> list[Route]:
         return JSONResponse(await asyncio.to_thread(ing.status))
 
     @_handler
+    async def ingress_cloudflare_zones(request: Request) -> JSONResponse:
+        ing = _require(getattr(ctx, "ingress", None), "ingress")
+        return JSONResponse(await asyncio.to_thread(ing.active_zones))
+
+    @_handler
     async def ingress_cloudflare(request: Request) -> JSONResponse:
         ing = _require(getattr(ctx, "ingress", None), "ingress")
         body = await _body(request)
@@ -463,6 +468,7 @@ def routes(ctx: Any) -> list[Route]:
         Route("/api/admin/topology/nodes/{id}", topology_rename, methods=["PUT"]),
         Route("/api/admin/ingress", ingress_get, methods=["GET"]),
         Route("/api/admin/ingress/ngrok", ingress_ngrok, methods=["PUT"]),
+        Route("/api/admin/ingress/cloudflare/zones", ingress_cloudflare_zones, methods=["POST"]),
         Route("/api/admin/ingress/cloudflare", ingress_cloudflare, methods=["PUT"]),
         Route("/healthz/cloudflare/{nonce}", ingress_cloudflare_probe, methods=["GET"]),
         Route("/api/admin/ingress/tailscale", ingress_tailscale, methods=["PUT"]),

@@ -1,5 +1,14 @@
 # Changelog
 
+## 4.2.0 — 2026-12-26
+
+- Group navigation into six sections, stack mobile records and show actual system isolation.
+- Distinguish tool policy, gateway advertisement and prerequisites. Record catalog fingerprints.
+- Require confirmation for disabling isolation and reject admin scope on new API tokens.
+- Restore MCP 2 node dispatch with bounded calls and prevent forwarding loops.
+- Recover Cloudflare provisioning on retry and verify managed hostname changes before committing.
+- Keep subprocess output working when busy servers have high file descriptors.
+
 ## 4.1.0 — 2026-12-22
 
 - Group machine endpoints using identity evidence and show directional traffic from measured local counters.

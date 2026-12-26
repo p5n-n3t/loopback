@@ -27,6 +27,16 @@ class FabricApiTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.client_cm.__exit__(None, None, None)
 
+    def test_zone_picker_only_shows_authorized_active_zones(self):
+        url = "/api/admin/ingress/cloudflare/zones"
+        self.assertEqual(self.c.post(url, json={}).status_code, 403)
+        active = {"name": "example.com", "id": "a" * 32}
+        with patch.object(self.server.CTX.ingress, "_cloudflare_api", return_value=[
+            {**active, "status": "active", "extra": "omitted"}, {**active, "status": "pending"},
+            {**active, "status": "active", "paused": True},
+        ]):
+            self.assertEqual(self.c.post(url, headers=self.csrf, json={}).json(), [active])
+
     def test_nodes_crud_never_returns_tokens(self):
         r = self.c.post("/api/admin/nodes", json={"name": "lab-vm", "url": "https://lab.example/mcp", "token": "super-secret-node-token",
                                                   "display_name": "Lab VM", "kind": "remote-vm", "group": "lab"}, headers=self.csrf)

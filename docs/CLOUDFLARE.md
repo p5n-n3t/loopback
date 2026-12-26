@@ -166,3 +166,9 @@ treated the same as any other public-internet path for probing purposes.
 - [SECURITY.md](../SECURITY.md) — network-boundary guidance before
   exposing anything publicly.
 - [DEPLOYMENT.md](DEPLOYMENT.md)
+
+## Changing a managed hostname
+
+Open Connections → Public tunnels. For optional DNS creation, place a zone-limited Cloudflare token with Zone Read and DNS Edit in the gateway configuration directory as cloudflare-dns.token (owner only, mode 600). Keep this separate from the tunnel credentials. Load authorized domains, select the active zone, enter the full hostname and explicitly select DNS creation. The picker lists up to 250 active zones.
+
+Review the hostname and confirm. The gateway requires an HTTPS response from this instance when switching names. Access policies blocking /healthz/cloudflare/ will prevent verification. On failure verify the previous route and check DNS for incomplete cleanup after provider timeouts. Existing records are preserved. On success reconnect clients at the new /mcp URL and authorize again.
