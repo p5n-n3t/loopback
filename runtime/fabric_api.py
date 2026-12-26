@@ -17,7 +17,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.routing import Route
 
 NAME_RE = re.compile(r"^[A-Za-z0-9_.-]{1,40}$")
@@ -336,18 +336,31 @@ def routes(ctx: Any) -> list[Route]:
         hostname = _opt_str(body, "hostname", 253)
         tunnel_id = _opt_str(body, "tunnel_id", 64)
         token_file = _opt_str(body, "token_file", 4096)
+        confirm_hostname = _opt_str(body, "confirm_hostname", 253)
+        dns_zone = _opt_str(body, "dns_zone", 32)
+        create_dns = _bool(body, "create_dns", False)
+        if dns_zone and not create_dns:
+            raise _HTTPError(400, "Explicitly authorize DNS creation before selecting a zone.")
+        if create_dns and (not enabled or not dns_zone):
+            raise _HTTPError(400, "DNS creation requires an enabled connector and a Cloudflare zone ID.")
         access_policy = body.get("access_policy") or "oauth"
         if not isinstance(access_policy, str):
             raise _HTTPError(400, "access_policy must be a string")
         try:
             result = await asyncio.to_thread(ing.apply_cloudflare, enabled, hostname, tunnel_id, token_file,
-                                             access_policy)
+                                             access_policy, confirm_hostname=confirm_hostname, dns_zone=dns_zone)
         except ValueError as exc:
             _audit(ctx, "ingress.cloudflare", hostname, "error", {"error": str(exc)[:300]})
             raise
         _audit(ctx, "ingress.cloudflare", hostname or "cloudflare", detail={"enabled": enabled,
                                                                             "access_policy": access_policy})
         return JSONResponse(result)
+
+    async def ingress_cloudflare_probe(request: Request) -> PlainTextResponse:
+        ing = getattr(ctx, "ingress", None)
+        proof = ing.cloudflare_probe_response(request.path_params["nonce"]) if ing is not None else None
+        return PlainTextResponse(proof or "", status_code=200 if proof else 404,
+                                 headers={"Cache-Control": "no-store"})
 
     @_handler
     async def ingress_ngrok(request: Request) -> JSONResponse:
@@ -451,6 +464,7 @@ def routes(ctx: Any) -> list[Route]:
         Route("/api/admin/ingress", ingress_get, methods=["GET"]),
         Route("/api/admin/ingress/ngrok", ingress_ngrok, methods=["PUT"]),
         Route("/api/admin/ingress/cloudflare", ingress_cloudflare, methods=["PUT"]),
+        Route("/healthz/cloudflare/{nonce}", ingress_cloudflare_probe, methods=["GET"]),
         Route("/api/admin/ingress/tailscale", ingress_tailscale, methods=["PUT"]),
         Route("/api/admin/ingress/{name}/restart", ingress_restart, methods=["POST"]),
         Route("/api/admin/ingress/{name}/diagnostics", ingress_diagnostics, methods=["GET"]),

@@ -164,6 +164,101 @@ class StaleIngressStateTests(unittest.TestCase):
                 self.assertEqual(m._cfg("cloudflare"), old)
                 self.assertEqual(m.yml_path.read_text() if m.yml_path.exists() else None, previous)
 
+    def _named_cloudflare(self):
+        m = self.manager
+        m.ctx.config = ConfigStore(SimpleNamespace(config_dir=str(self.cfg_dir)))
+        m.ctx.refresh_auth_urls = Mock()
+        tunnel = "abcddcba-0000-4000-8000-0123456789ab"
+        (self.home / ".cloudflared").mkdir()
+        (self.home / ".cloudflared" / f"{tunnel}.json").write_text("{}")
+        m._write_cloudflared_yml(tunnel, "old.example.com")
+        m.ctx.config.save({"ingress": {"cloudflare": {"enabled": True, "hostname": "old.example.com",
+                                                      "tunnel_id": tunnel, "config_file": str(m.yml_path)}}})
+        return m
+
+    def test_hostname_requires_confirmation_and_preserves_custom_routes(self):
+        m = self._named_cloudflare()
+        with patch.object(m, "stop_cloudflare") as stop, patch("ingress.find_cloudflared", return_value="/fixture/cloudflared"):
+            with self.assertRaisesRegex(IngressError, "Confirm the new public hostname"):
+                m.apply_cloudflare(True, "new.example.com")
+            m.yml_path.write_text(m.yml_path.read_text() + "# owner-managed additional route\n")
+            with self.assertRaisesRegex(IngressError, "custom routes"):
+                m.apply_cloudflare(True, "new.example.com", confirm_hostname="new.example.com")
+            stop.assert_not_called()
+
+    def test_hostname_change_preserves_other_paths_and_returns_reconnect_url(self):
+        m = self._named_cloudflare()
+        before = m.ctx.config.data["ingress"]["tailscale"].copy()
+
+        def reaches_this_instance(host, nonce, proof):
+            self.assertEqual(host, "new.example.com")
+            self.assertEqual(m.cloudflare_probe_response(nonce), proof)
+            return {"ok": True}
+
+        with patch("ingress.find_cloudflared", return_value="/fixture/cloudflared"), \
+             patch.object(m, "_owned_cloudflared", return_value=True), \
+             patch.object(m, "cloudflared_pid", return_value=1000), \
+             patch.object(m, "stop_cloudflare"), patch.object(m, "start_cloudflare", return_value={"ok": True}), \
+             patch.object(m, "_verify_cloudflare_hostname", side_effect=reaches_this_instance):
+            result = m.apply_cloudflare(True, "new.example.com", confirm_hostname="new.example.com")
+        self.assertEqual(result["reconnect"]["url"], "https://new.example.com/mcp")
+        self.assertEqual(result["verification"]["state"], "ok")
+        self.assertIsNone(m._cloudflare_probe)
+        self.assertEqual(m.ctx.config.data["ingress"]["tailscale"], before)
+        self.assertIn("new.example.com", m.yml_path.read_text())
+
+    def test_hostname_change_rolls_back_even_when_tunnel_registered_and_removes_only_its_dns(self):
+        m = self._named_cloudflare()
+        old = m._cfg("cloudflare")
+        original_yaml = m.yml_path.read_text()
+        zone = "a" * 32
+        record_id = "b" * 32
+        record = {}
+        api_calls = []
+
+        def cloudflare_api(method, path, **kwargs):
+            api_calls.append((method, path))
+            if method == "POST":
+                record.update(kwargs["json"])
+                return {"id": record_id}
+            if method == "GET" and path.endswith(record_id):
+                return record
+            if method == "GET" and path.endswith(zone):
+                return {"name": "example.com", "status": "active"}
+            return []
+
+        def wrong_instance(*_):
+            m.ctx.config.save({"ingress": {"tailscale": {"https_port": 8443}}})
+            return {"ok": False, "error": "unexpected endpoint"}
+
+        with patch("ingress.find_cloudflared", return_value="/fixture/cloudflared"), \
+             patch.object(m, "_owned_cloudflared", return_value=True), \
+             patch.object(m, "cloudflared_pid", return_value=1000), \
+             patch.object(m, "stop_cloudflare"), patch.object(m, "start_cloudflare", return_value={"ok": True}) as start, \
+             patch("ingress.time.monotonic", side_effect=[0, 0, 0, 21]), patch("ingress.time.sleep"), \
+             patch.object(m, "_log_has_connection", return_value=True), \
+             patch.object(m, "_verify_cloudflare_hostname", side_effect=wrong_instance), \
+             patch.object(m, "_cloudflare_api", side_effect=cloudflare_api):
+            with self.assertRaisesRegex(IngressError, "Previous configuration restored"):
+                m.apply_cloudflare(True, "new.example.com", confirm_hostname="new.example.com", dns_zone=zone)
+        self.assertEqual(start.call_count, 2)
+        self.assertEqual(m._cfg("cloudflare"), old)
+        self.assertEqual(m.ctx.config.data["ingress"]["tailscale"]["https_port"], 8443)
+        self.assertEqual(m.yml_path.read_text(), original_yaml)
+        self.assertEqual(api_calls[-1], ("DELETE", f"/zones/{zone}/dns_records/{record_id}"))
+        self.assertIsNone(m._cloudflare_probe)
+
+    def test_dns_conflict_stops_before_connector_or_dns_mutation(self):
+        m = self._named_cloudflare()
+        record = {"name": "new.example.com", "type": "A", "content": "192.0.2.1"}
+        with patch("ingress.find_cloudflared", return_value="/fixture/cloudflared"), \
+             patch.object(m, "stop_cloudflare") as stop, \
+             patch.object(m, "_cloudflare_api", side_effect=[{"name": "example.com", "status": "active"}, [record]]) as api:
+            with self.assertRaisesRegex(IngressError, "already has DNS records"):
+                m.apply_cloudflare(True, "new.example.com", confirm_hostname="new.example.com", dns_zone="a" * 32)
+        stop.assert_not_called()
+        self.assertEqual([call.args[0] for call in api.call_args_list], ["GET", "GET"])
+
     def test_an_old_success_line_cannot_validate_a_new_tunnel(self):
         m = self.manager
         m.log_path.write_text("Registered tunnel connection\n")

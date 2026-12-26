@@ -131,6 +131,24 @@ class FabricApiTests(unittest.TestCase):
         checks = diag if isinstance(diag, list) else diag.get("checks", [])
         self.assertTrue(all({"name", "ok"} <= set(c) for c in checks))
 
+    def test_cloudflare_dns_requires_explicit_authorization_and_probe_is_ephemeral(self):
+        manager = self.server.CTX.ingress
+        with patch.object(manager, "apply_cloudflare") as apply:
+            response = self.c.put("/api/admin/ingress/cloudflare", headers=self.csrf, json={
+                "enabled": True, "hostname": "new.example.com", "dns_zone": "a" * 32,
+            })
+        self.assertEqual(response.status_code, 400)
+        apply.assert_not_called()
+        path = "/healthz/cloudflare/temporary-nonce"
+        self.assertEqual(self.c.get(path).status_code, 404)
+        with patch.object(manager, "_cloudflare_probe", ("temporary-nonce", "expected-proof")):
+            response = self.c.get(path)
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.text, "expected-proof")
+            self.assertEqual(response.headers.get("Cache-Control"), "no-store")
+            self.assertEqual(self.c.get(path + "x").status_code, 404)
+        self.assertEqual(self.c.get(path).status_code, 404)
+
     def test_validate_path_endpoint(self):
         home = self.server.CTX.identity.home
         r = self.c.post("/api/admin/permissions/validate-path", json={"path": "~/projects"}, headers=self.csrf).json()
