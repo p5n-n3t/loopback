@@ -62,6 +62,7 @@ it):
 | `--ingress {local,tailscale,cloudflare,ngrok,both}` | Ingress to configure immediately. |
 | `--host`, `--port` | Override the listen address. |
 | `--tailscale-mode {serve,funnel}` | See [TAILSCALE.md](TAILSCALE.md). |
+| `--cloudflare-oauth` | Sign in through Cloudflare browser OAuth, create a named tunnel, and route `--host` (interactive terminal required). |
 | `--cloudflare-token-file`, `--cloudflare-tunnel-id` | See [CLOUDFLARE.md](CLOUDFLARE.md). |
 | `--no-service` | Use PID-file supervision for this config directory. To run alongside another gateway, also set a separate config directory, launcher directory, and port. |
 | `--no-autostart` | Alias for `--no-service`. |

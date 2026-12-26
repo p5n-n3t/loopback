@@ -6,7 +6,8 @@ Cloudflare Access in front of it.
 
 ## Prerequisites
 
-- A domain on Cloudflare and the `cloudflared` client installed.
+- A domain on Cloudflare. The installer checks for `cloudflared` and offers to
+  install it when it is missing.
 - Either a **named tunnel** (created with `cloudflared tunnel create`, with
   a `config_file` and credentials file) or a **token tunnel** (a tunnel
   token from the Cloudflare dashboard, stored in a `token_file`).
@@ -53,6 +54,31 @@ Loopback's own) — see [AUTHENTICATION.md](AUTHENTICATION.md) for how
 protected-resource metadata advertises this.
 
 ## Enabling
+
+For a new named tunnel, the interactive installer can complete the Cloudflare
+browser OAuth flow and route the requested host in one pass:
+
+```bash
+./install.sh --ingress cloudflare --host loopbackora1.ziopsyop.tech --cloudflare-oauth
+```
+
+If there is no usable `~/.cloudflared/cert.pem`, the installer runs
+`cloudflared tunnel login`, waits for browser authorization, creates a tunnel
+named after the hostname's first label, and runs `cloudflared tunnel route
+dns`. Cloudflare's certificate and the new tunnel credential remain in
+`~/.cloudflared`; Loopback stores only the tunnel ID and generated YAML path in
+its config. The flow requires an interactive terminal. Non-interactive
+installs must supply an existing tunnel ID, token file, or YAML file. Existing
+Cloudflare routes and tunnels are never removed by the installer.
+
+The `cert.pem` created by Cloudflare OAuth is an account credential. Keep it
+private; the installer restricts the certificate and tunnel credentials to the
+owning user.
+
+After installation, the MCP, health, and dashboard URLs all use the same
+configured hostname. For this example they are `https://loopbackora1.ziopsyop.tech/mcp`,
+`https://loopbackora1.ziopsyop.tech/healthz`, and
+`https://loopbackora1.ziopsyop.tech/admin`.
 
 ```bash
 loopback install --ingress cloudflare --cloudflare-token-file /path/to/token

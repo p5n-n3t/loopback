@@ -12,15 +12,20 @@ from optional_tools import find_cloudflared
 
 
 def inventory(home: Path) -> dict[str, Any]:
+    cloudflared = find_cloudflared(home)
+    cert = home / ".cloudflared" / "cert.pem"
     result: dict[str, Any] = {
         "binaries": {**{name: bool(shutil.which(name)) for name in ("tailscale", "ngrok", "ssh")},
-                     "cloudflared": bool(find_cloudflared(home))},
+                     "cloudflared": bool(cloudflared)},
+        "cloudflare_auth": ("not-installed" if not cloudflared else
+                            "certificate-present" if cert.is_file() and not cert.is_symlink() else
+                            "needs-oauth-login"),
         "tailscale": {"state": "not-installed", "routes": "unknown"},
         "ssh_aliases": [], "ssh_config": "not-found", "scope": "local read-only; no remote connections",
         "cloudflare_configs": [],
     }
-    for root in (home / ".cloudflared", home / ".config" / "cloudflared"):
-        for name in ("loopback.yml", "config.yml", "config.yaml"):
+    for root in (home / ".cloudflared", home / ".config" / "cloudflared", home / ".config" / "loopback"):
+        for name in ("loopback.yml", "config.yml", "config.yaml", "cloudflared.yml"):
             path = root / name
             if path.is_file() and not path.is_symlink():
                 result["cloudflare_configs"].append(str(path))

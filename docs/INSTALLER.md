@@ -16,12 +16,22 @@ Mesh access connects machines. Endpoint exposure lets an MCP client reach this g
 | Local | This computer | None |
 | Tailscale Serve | Tailnet devices | An authenticated Tailscale daemon |
 | Tailscale Funnel | Public internet | Tailscale, an available supported HTTPS port, explicit public confirmation |
-| Named Cloudflare | Public or Access-protected | Stable hostname and tunnel credentials/configuration |
+| Named Cloudflare | Public or Access-protected | Stable hostname and a locally managed tunnel; the interactive installer can authenticate and provision it through Cloudflare browser OAuth |
 | ngrok | Public internet | Official agent, fixed account hostname, existing v3 config, explicit public confirmation |
 
 Existing external Serve/Funnel routes remain protected. Loopback does not reset a handler belonging to RotoXY or another application.
 The dashboard can configure another supported HTTPS port when 443 is occupied.
 See [TUNNEL-PROVIDERS.md](TUNNEL-PROVIDERS.md) for evaluation and unsupported choices.
+
+For Cloudflare, choose the browser sign-in option when prompted. The installer
+checks whether `cloudflared` is installed, starts `cloudflared tunnel login` if
+the current user has no usable OAuth certificate, creates a named tunnel, and
+routes the requested hostname to it. The browser flow asks you to select the
+Cloudflare zone that owns the hostname. The account certificate and per-tunnel
+credentials stay under `~/.cloudflared` with owner-only permissions. Existing
+YAML, token-file, and tunnel-ID choices remain available. The browser flow
+requires a terminal; non-interactive installs must provide an existing tunnel
+credential/configuration.
 
 Example new ngrok installation:
 

@@ -1098,22 +1098,24 @@ def ask_install_questions(args: argparse.Namespace, found: dict[str, Any] | None
         except EOFError:
             args.host = None
     if args.ingress in ("cloudflare", "both") and interactive and not any(
-            (args.cloudflare_config, args.cloudflare_tunnel_id, args.cloudflare_token_file)):
+            (args.cloudflare_config, args.cloudflare_tunnel_id, args.cloudflare_token_file, args.cloudflare_oauth)):
         choices = found.get("cloudflare_configs") or []
         for path in choices:
             say(f"  Existing Cloudflare configuration found at {path}")
-        say("Use an existing Cloudflare tunnel. Never paste a tunnel token into this prompt.")
+        say("Cloudflare authentication uses a browser OAuth flow; never paste a token into this prompt.")
         try:
-            option = input("1) Import YAML path  2) Private token file path  3) Named tunnel ID  4) Set up later [4] ").strip()
+            option = input("1) Sign in in browser and create a named tunnel (recommended)  2) Import YAML  3) Token file  4) Existing tunnel ID  5) Set up later [1] ").strip() or "1"
             if option == "1":
+                args.cloudflare_oauth = True
+            elif option == "2":
                 default = choices[0] if len(choices) == 1 else ""
                 args.cloudflare_config = input(f"Configuration path [{default}] ").strip() or default
-            elif option == "2":
-                args.cloudflare_token_file = input("Private file path (not the token) ").strip()
             elif option == "3":
+                args.cloudflare_token_file = input("Private file path (not the token) ").strip()
+            elif option == "4":
                 args.cloudflare_tunnel_id = input("Tunnel UUID ").strip()
-            elif option not in {"", "4"}:
-                die("Choose 1, 2, 3 or 4.", 2)
+            elif option != "5":
+                die("Choose 1, 2, 3, 4 or 5.", 2)
         except EOFError:
             die("Installation cancelled while selecting Cloudflare credentials.", 2)
     if args.ingress == "ngrok" and not args.ngrok_config and interactive:
@@ -1163,6 +1165,115 @@ def ask_install_questions(args: argparse.Namespace, found: dict[str, Any] | None
             args.install_browser_engine = confirm("Also run the vendor's agent-browser install to download its browser engine?")
     if args.tailscale_sudo and args.ingress not in ("tailscale", "both"):
         die("--tailscale-sudo requires Tailscale ingress", 2)
+
+
+def setup_cloudflare_oauth(args: argparse.Namespace, home: Path) -> None:
+    """Authenticate in a browser, create a named tunnel, and route its hostname."""
+    from optional_tools import find_cloudflared
+
+    binary = find_cloudflared(home)
+    if not binary:
+        die("Cloudflare Tunnel was selected but cloudflared is not installed. Rerun install.sh and accept its cloudflared installation prompt.", 2)
+    if not args.host:
+        die("Cloudflare OAuth setup requires --host with a hostname in a Cloudflare-managed zone.", 2)
+    from config import HOSTNAME_RE
+    if not HOSTNAME_RE.fullmatch(args.host) or "." not in args.host:
+        die("Cloudflare OAuth setup requires a fully-qualified hostname such as loopbackora1.example.com.", 2)
+    if not sys.stdin.isatty() or args.non_interactive:
+        die("Cloudflare browser OAuth needs an interactive terminal. Rerun without --non-interactive, or supply an existing tunnel ID/config/token file.", 2)
+
+    cert = home / ".cloudflared" / "cert.pem"
+    if cert.is_symlink():
+        die(f"Refusing to use linked Cloudflare certificate path: {cert}", 2)
+    authenticated = False
+    if cert.is_file():
+        say(f"Cloudflare OAuth certificate found at {cert}.")
+        try:
+            use_existing = input("Check and reuse this Cloudflare login? [Y/n] ").strip().lower() not in {"n", "no"}
+        except EOFError:
+            die("Installation cancelled while selecting the Cloudflare login.", 2)
+        if use_existing:
+            try:
+                checked = subprocess.run([binary, "tunnel", "list", "--output", "json"],
+                                         stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+                authenticated = checked.returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                authenticated = False
+            if not authenticated:
+                say("The existing Cloudflare certificate could not authenticate; starting browser login.")
+    if not authenticated:
+        say("Cloudflare will open a browser login. Select the Cloudflare zone that owns the requested hostname.")
+        say("If this server cannot open a browser, copy the URL printed by cloudflared into your browser and finish authorization.")
+        result = subprocess.run([binary, "tunnel", "login"], check=False)
+        if result.returncode or not cert.is_file() or cert.is_symlink():
+            die("Cloudflare OAuth did not complete. Rerun the installer and finish the browser authorization.", 1)
+    try:
+        os.chmod(cert, 0o600)
+    except OSError as exc:
+        die(f"Cloudflare login succeeded but the certificate permissions could not be secured: {exc}", 1)
+
+    label = args.host.split(".", 1)[0].lower()
+    tunnel_name = re.sub(r"[^a-z0-9_.-]+", "-", label).strip(".-")[:63]
+    if not tunnel_name:
+        die("Could not derive a safe tunnel name from the hostname.", 2)
+    try:
+        listed = subprocess.run([binary, "tunnel", "list", "--output", "json"],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        die(f"Cloudflare OAuth completed, but tunnel listing failed: {exc}", 1)
+    if listed.returncode:
+        die("Cloudflare OAuth completed, but tunnel listing failed. Check the selected account and rerun.", 1)
+    try:
+        rows = json.loads(listed.stdout or "[]")
+        if isinstance(rows, dict):
+            rows = rows.get("result") or rows.get("tunnels") or []
+        if not isinstance(rows, list):
+            rows = []
+    except (json.JSONDecodeError, TypeError):
+        rows = []
+    same_name = [row for row in rows if isinstance(row, dict) and row.get("name") == tunnel_name]
+    if same_name:
+        tid = str(same_name[0].get("id") or "")
+        credentials = home / ".cloudflared" / f"{tid}.json"
+        if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", tid, re.I) or not credentials.is_file() or credentials.is_symlink():
+            die(f"A Cloudflare tunnel named {tunnel_name} already exists but its local credentials are unavailable. Choose a different hostname or configure that tunnel from Cloudflare.", 2)
+        say(f"Reusing existing named tunnel {tunnel_name}.")
+    else:
+        try:
+            created = subprocess.run([binary, "tunnel", "--output", "json", "create", tunnel_name],
+                                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            die(f"Cloudflare tunnel creation failed or timed out: {exc}. Check Cloudflare before retrying.", 1)
+        if created.returncode:
+            die("Cloudflare login succeeded, but tunnel creation failed: " + redact((created.stderr or created.stdout).strip())[:400], 1)
+        try:
+            result = json.loads(created.stdout or "{}")
+            tid = str(result.get("id") or "") if isinstance(result, dict) else ""
+        except (json.JSONDecodeError, TypeError):
+            tid = ""
+        if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", tid, re.I):
+            match = re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", created.stdout + created.stderr, re.I)
+            tid = match.group(0) if match else ""
+        if not tid:
+            die("Cloudflare created or may have created a tunnel, but its ID could not be read. Check Cloudflare before retrying.", 1)
+        credentials = home / ".cloudflared" / f"{tid}.json"
+        if not credentials.is_file() or credentials.is_symlink():
+            die(f"Cloudflare created tunnel {tunnel_name}, but its local credential file is missing. Check {home / '.cloudflared'} before retrying.", 1)
+        try:
+            os.chmod(credentials, 0o600)
+        except OSError as exc:
+            die(f"Cloudflare created tunnel {tunnel_name}, but credential permissions could not be secured: {exc}", 1)
+        say(f"Created Cloudflare tunnel {tunnel_name}.")
+
+    try:
+        routed = subprocess.run([binary, "tunnel", "route", "dns", tid, args.host],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        die(f"Cloudflare DNS routing failed or timed out: {exc}. The tunnel was left intact; check DNS before retrying.", 1)
+    if routed.returncode:
+        die("Cloudflare tunnel is ready, but DNS routing failed: " + redact((routed.stderr or routed.stdout).strip())[:400] + ". The tunnel was left intact; resolve the DNS conflict and rerun.", 1)
+    args.cloudflare_tunnel_id = tid
+    say(f"Cloudflare DNS route configured: https://{args.host}")
 
 
 def prepare_optional_tools(args: argparse.Namespace, report: Report) -> None:
@@ -1297,10 +1408,28 @@ def cmd_install(args: argparse.Namespace) -> int:
     say("\nLocal infrastructure inventory (read-only; no remote hosts contacted)")
     for name, available in found["binaries"].items():
         say(f"  {name:12} {'available' if available else 'not installed'}")
+    say(f"  Cloudflare OAuth  {found.get('cloudflare_auth', 'unknown')}")
     say(f"  Tailscale    {found['tailscale']['state']}; existing routes: {found['tailscale']['routes']}")
     say(f"  SSH aliases  {len(found['ssh_aliases'])} observed ({found['ssh_config']})")
     say("Existing routes remain externally owned. Installation does not replace them.")
     ask_install_questions(args, found)
+    try:
+        cfg.mkdir(parents=True, exist_ok=True)
+        if not cfg.is_dir() or not os.access(cfg, os.W_OK):
+            raise OSError("configuration directory is not writable")
+    except OSError as exc:
+        die(f"Cannot prepare Loopback's configuration directory {cfg}: {exc}. Fix its owner/permissions before Cloudflare provisioning.", 1)
+    if not (args.no_service or args.no_autostart):
+        service_check = service_manager(cfg, ident)
+        if service_check.detect() == "systemd-user":
+            try:
+                service_check.unit_path.parent.mkdir(parents=True, exist_ok=True)
+                if not os.access(service_check.unit_path.parent, os.W_OK):
+                    raise OSError("systemd user unit directory is not writable")
+            except OSError as exc:
+                die(f"Cannot prepare the systemd user service directory {service_check.unit_path.parent}: {exc}. Fix its owner/permissions before Cloudflare provisioning.", 1)
+    if args.ingress in ("cloudflare", "both") and args.cloudflare_oauth:
+        setup_cloudflare_oauth(args, Path(ident.home))
     if getattr(args, "tailscale_login", False):
         if not shutil.which("sudo") or not shutil.which("tailscale"):
             die("Tailscale enrollment needs sudo and an installed Tailscale client.", 2)
@@ -2955,6 +3084,8 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--port", type=int)
     sp.add_argument("--tailscale-mode", choices=("serve", "funnel"), help="Serve by default. Funnel requires public exposure consent.")
     cf = sp.add_mutually_exclusive_group()
+    cf.add_argument("--cloudflare-oauth", action="store_true",
+                    help="authenticate in a browser, create a named tunnel, and route --host")
     cf.add_argument("--cloudflare-token-file")
     cf.add_argument("--cloudflare-tunnel-id")
     cf.add_argument("--cloudflare-config", help="validate and reuse an existing cloudflared YAML file without changing its routes")

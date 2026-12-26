@@ -10,7 +10,8 @@
 #
 # Options (passed through to 'cli.py install'):
 #   --non-interactive  --ingress local|tailscale|cloudflare|both|ngrok  --host FQDN
-#   --port N  --tailscale-mode serve|funnel  --cloudflare-token-file PATH
+#   --port N  --tailscale-mode serve|funnel  --cloudflare-oauth
+#   --cloudflare-token-file PATH
 #   --cloudflare-tunnel-id ID  --cloudflare-config YAML  --no-service  --no-autostart  --source DIR
 #   --enable-linger  --tailscale-sudo  --install-agent-browser  --install-browser-engine
 #   --ngrok-config PATH  --settings-file PATH  --yes  --allow-root
@@ -396,7 +397,7 @@ install_tailscale(){
 }
 
 case "$INGRESS" in
-  cloudflare|both) install_cloudflared || warn "Cloudflare unavailable. The local installation can continue, tunnel readiness is unknown." ;;
+  cloudflare|both) install_cloudflared || die "Cloudflare ingress was selected but cloudflared is unavailable. Install cloudflared and rerun so OAuth setup can finish." ;;
 esac
 case "$INGRESS" in
   tailscale|both) install_tailscale || warn "Tailscale unavailable. The local installation can continue, tailnet readiness is unknown." ;;
