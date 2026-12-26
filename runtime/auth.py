@@ -630,9 +630,12 @@ class AuthStore:
     def pop_authz_request(self, rid: str, csrf: str) -> dict[str, Any] | None:
         with self._lock, self._connect() as db:
             row = db.execute("SELECT params,csrf,expires_at FROM authz_requests WHERE id=?", (rid,)).fetchone()
-            db.execute("DELETE FROM authz_requests WHERE id=? OR expires_at<?", (rid, time.time()))
-        if not row or row["expires_at"] < time.time() or not hmac.compare_digest(row["csrf"], csrf):
-            return None
+            now = time.time()
+            db.execute("DELETE FROM authz_requests WHERE expires_at<?", (now,))
+            if not row or row["expires_at"] < now or not hmac.compare_digest(row["csrf"], csrf):
+                return None
+            if db.execute("DELETE FROM authz_requests WHERE id=?", (rid,)).rowcount != 1:
+                return None
         return json.loads(row["params"])
 
     # ------------------------------------------------------------- auth codes

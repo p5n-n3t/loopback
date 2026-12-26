@@ -196,9 +196,10 @@ class MCPAcceptanceTests(unittest.TestCase):
 
     @unittest.skipIf(sys.platform.startswith("win"), "POSIX signal")
     def test_process_signal_owned_fixture(self):
-        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        marker = "loopback-process-fixture-" + os.urandom(12).hex()
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)", marker])
         try:
-            self.assertIn(child.pid, [item["pid"] for item in self.tool("process_list")["processes"]])
+            self.assertIn(child.pid, [item["pid"] for item in self.tool("process_list", query=marker)["processes"]])
             result = self.tool("process_kill", pid=child.pid)
             self.assertIn(child.pid, result["pids"])
             self.assertLess(child.wait(timeout=5), 0)

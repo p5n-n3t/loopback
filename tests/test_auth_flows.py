@@ -423,6 +423,62 @@ class ConnectorSetupTests(unittest.TestCase):
 
 
 class DashboardAccountTests(unittest.TestCase):
+    def test_authorization_request_is_single_use_across_store_instances(self):
+        import concurrent.futures
+        import tempfile
+        import threading
+        from unittest.mock import patch
+        from auth import AuthStore
+
+        with tempfile.TemporaryDirectory() as directory:
+            stores = [AuthStore(Path(directory), resource_uris=[RESOURCE], base_urls=[RESOURCE[:-4]])
+                      for _ in range(2)]
+            request_id, csrf = stores[0].stash_authz_request({"client_id": "example"})
+            both_read = threading.Barrier(2, timeout=5)
+
+            class ConnectionProxy:
+                def __init__(self, connection):
+                    self.connection = connection
+
+                def __enter__(self):
+                    self.connection.__enter__()
+                    return self
+
+                def __exit__(self, *args):
+                    try:
+                        return self.connection.__exit__(*args)
+                    finally:
+                        self.connection.close()
+
+                def execute(self, sql, parameters=()):
+                    cursor = self.connection.execute(sql, parameters)
+                    if sql.startswith("SELECT params,csrf,expires_at"):
+                        class CursorProxy:
+                            def fetchone(self):
+                                row = cursor.fetchone()
+                                both_read.wait()
+                                return row
+                        return CursorProxy()
+                    return cursor
+
+            original = [store._connect for store in stores]
+            with patch.object(stores[0], "_connect", side_effect=lambda: ConnectionProxy(original[0]())), \
+                 patch.object(stores[1], "_connect", side_effect=lambda: ConnectionProxy(original[1]())), \
+                 concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+                results = list(executor.map(lambda store: store.pop_authz_request(request_id, csrf), stores))
+            self.assertEqual(results.count({"client_id": "example"}), 1)
+            self.assertEqual(results.count(None), 1)
+
+    def test_invalid_authorization_csrf_does_not_consume_request(self):
+        import tempfile
+        from auth import AuthStore
+        with tempfile.TemporaryDirectory() as directory:
+            store = AuthStore(Path(directory), resource_uris=[RESOURCE], base_urls=[RESOURCE[:-4]])
+            request_id, csrf = store.stash_authz_request({"client_id": "example"})
+            self.assertIsNone(store.pop_authz_request(request_id, "invalid"))
+            self.assertEqual(store.pop_authz_request(request_id, csrf), {"client_id": "example"})
+            self.assertIsNone(store.pop_authz_request(request_id, csrf))
+
     def test_old_database_adds_username_without_resetting_password(self):
         import sqlite3
         import tempfile

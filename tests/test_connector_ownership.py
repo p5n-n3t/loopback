@@ -117,6 +117,7 @@ class StaleIngressStateTests(unittest.TestCase):
         manager.ctx.config.data["ingress"]["cloudflare"].update(enabled=True, token_file=str(token))
         with patch("ingress.shutil.which", return_value="/usr/bin/cloudflared"), \
              patch("ingress.subprocess.Popen", side_effect=OSError("fixture failure")) as spawn, \
+             patch.object(manager, "_systemd_connector", return_value=False), \
              patch.object(manager, "_matching_cloudflared_pid", return_value=None), \
              patch("ingress.time.monotonic", return_value=100) as clock:
             self.assertFalse(manager.ensure_started()["ok"])
