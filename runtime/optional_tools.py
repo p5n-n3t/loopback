@@ -107,6 +107,33 @@ def version(path: str | None) -> str | None:
     return None
 
 
+DOCUMENT_PACKAGES = ("python-docx", "openpyxl", "pypdf")
+
+
+def document_packages() -> dict[str, str | None]:
+    versions = {}
+    for dist in DOCUMENT_PACKAGES:
+        try:
+            versions[dist] = metadata.version(dist)
+        except metadata.PackageNotFoundError:
+            versions[dist] = None
+    return versions
+
+
+def desktop_prerequisite(desktop) -> str | None:
+    """Check static requirements without opening a connection to the display."""
+    env = desktop.env
+    if platform.system() != "Linux":
+        return "Desktop automation requires Linux/X11."
+    if env.get("WAYLAND_DISPLAY") or (env.get("XDG_SESSION_TYPE") or "").lower() == "wayland":
+        return "Wayland session detected. Desktop automation requires X11."
+    if not env.get("DISPLAY"):
+        return "The service has no X11 DISPLAY."
+    if not shutil.which("xdotool"):
+        return "xdotool is missing."
+    return None
+
+
 def inspect_tools(ctx) -> dict:
     """Probe only local binary versions, package metadata and desktop display access."""
     from desktop import DesktopAdapter
@@ -127,12 +154,6 @@ def inspect_tools(ctx) -> dict:
         except PolicyError:
             return False
 
-    packages = {}
-    for dist in ("python-docx", "openpyxl", "pypdf"):
-        try:
-            packages[dist] = metadata.version(dist)
-        except metadata.PackageNotFoundError:
-            packages[dist] = None
     return {
         "platform": f"{platform.system()} {platform.machine()}",
         "browser": {"executable": path, "version": version(path), "package": browser_platform(),
@@ -142,5 +163,5 @@ def inspect_tools(ctx) -> dict:
                     "permission": allowed("desktop"), "session": display["x11"]["state"],
                     "available": display["available"], "reason": display["reason"],
                     "screenshot": display["operations"]["screenshot"]["ready"]},
-        "documents": packages,
+        "documents": document_packages(),
     }

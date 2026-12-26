@@ -1107,6 +1107,16 @@ try { await put('/api/admin/config', { sandbox: { acknowledge_unenforced: t.chec
  * returns the resulting catalog, which is rendered back verbatim. Changes are serialized through one queue so a
  * rapid second click can never overwrite the first, and the checkbox state always comes from the server. */
 const tl = { queue: Promise.resolve(), tools: [] };
+const toolConfigured = t => t.configured ?? (t.enabled !== false);
+const toolAdvertised = t => t.advertised ?? (t.enabled !== false);
+function toolExposure(t) {
+const readiness = { blocked: 'Blocked by policy', unavailable: 'Missing prerequisite', prerequisites_present: 'Prerequisites found', unknown: 'Readiness unknown' };
+const check = t.last_adapter_check;
+return H`<div class="chips">${badge(toolAdvertised(t) ? 'Advertised' : 'Hidden', toolAdvertised(t) ? 'ok' : 'off')}
+${badge(readiness[t.readiness] || readiness.unknown, t.readiness === 'blocked' || t.readiness === 'unavailable' ? 'warn' : 'info')}</div>
+<div class="small muted">${t.hidden_reason || t.readiness_reason || ''}</div>
+${check ? H`<div class="small muted">Last browser adapter check ${check.ok ? 'passed' : 'failed'}.</div>` : ''}`;
+}
 function toolRows(T) {
 const groups = {};
 T.forEach(t => { (groups[t.category || 'other'] = groups[t.category || 'other'] || []).push(t); });
@@ -1118,24 +1128,25 @@ if (a.idempotentHint) c.push(badge('idempotent', 'info'));
 if (t.network || a.openWorldHint) c.push(badge('network', 'warn'));
 return c;
 };
-return Object.keys(groups).sort().map(g => H`<tr class="group-row" data-group="${g}"><td colspan="6"><span class="grow">${g} <span class="muted">· ${groups[g].filter(t => t.enabled !== false).length}/${groups[g].length} on</span></span>
+return Object.keys(groups).sort().map(g => H`<tr class="group-row" data-group="${g}"><td colspan="7"><span class="grow">${g} <span class="muted">· ${groups[g].filter(toolAdvertised).length}/${groups[g].length} advertised</span></span>
 <span class="group-actions"><button type="button" class="sm ghost" data-act="tools-group" data-group="${g}" data-on="1">All on</button><button type="button" class="sm ghost" data-act="tools-group" data-group="${g}" data-on="0">All off</button></span></td></tr>${groups[g].map(t => H`<tr data-tool="${(t.name + ' ' + (t.title || '') + ' ' + g).toLowerCase()}" data-tool-name="${t.name}" data-tool-group="${g}">
-<td><input type="checkbox" data-change="tool-toggle" data-name="${t.name}"${chk(t.enabled !== false)} aria-label="Enable ${t.name}"></td>
+<td><input type="checkbox" data-change="tool-toggle" data-name="${t.name}"${chk(toolConfigured(t))} aria-label="Allow ${t.name} in tool policy"></td>
 <td><code>${t.name}</code>${t.title && t.title !== t.name ? H` <b>${t.title}</b>` : ''}<div class="small muted">${String(t.description || '').slice(0, 160)}</div></td>
-<td><div class="chips">${ann(t)}</div></td><td><code class="small">${t.scope || ''}</code></td><td>${t.target || ''}</td><td>${t.approval && t.approval !== 'none' ? badge(t.approval, 'warn') : badge('none', 'off')}</td></tr>`)}`);
+<td data-tool-exposure="${t.name}">${toolExposure(t)}</td><td><div class="chips">${ann(t)}</div></td><td><code class="small">${t.scope || ''}</code></td><td>${t.target || ''}</td><td>${t.approval && t.approval !== 'none' ? badge(t.approval, 'warn') : badge('none', 'off')}</td></tr>`)}`);
 }
 function toolSummary(T) {
-const on = T.filter(t => t.enabled !== false).length;
-return `${on} of ${T.length} tools enabled. Disabled tools are hidden from tools/list and refused at tools/call.`;
+const profile = T[0]?.policy_profile;
+return `${T.length} registered · ${T.filter(toolConfigured).length} allowed by tool policy · ${T.filter(toolAdvertised).length} advertised in tools/list${profile ? ` · ${profile} profile` : ''}`;
 }
 views.tools = async v => {
 const tools = await get('/api/admin/tools');
 const T = tl.tools = arr(tools, 'tools');
 v.render(H`${head('MCP tools', raw(`<span data-tools-summary>${esc(toolSummary(T))}</span>`), H`<input type="search" placeholder="Filter tools" data-input="tool-filter" aria-label="Filter tools">`)}
-<div class="card"><div class="row bulk-bar" data-testid="tools-bulk"><span class="small muted grow" data-tools-scope>Bulk actions apply to all ${T.length} tools.</span>
+<div class="card"><p class="small muted">The gateway shows its current catalog. Clients can retain an earlier list until they refresh it. The scope column shows what each call requires. Client authorization and end-to-end execution are unverified here.</p>
+<div class="row bulk-bar" data-testid="tools-bulk"><span class="small muted grow" data-tools-scope>Bulk actions apply to all ${T.length} tools.</span>
 <button type="button" class="sm" data-act="tools-bulk" data-on="1" data-testid="tools-select-all">Select all</button>
 <button type="button" class="sm" data-act="tools-bulk" data-on="0" data-testid="tools-deselect-all">Deselect all</button></div>
-${table(['On', 'Tool', 'Annotations', 'Scope', 'Target', 'Approval'], toolRows(T), 'No tools reported.')}</div>`);
+${table(['Allowed', 'Tool', 'Gateway exposure', 'Annotations', 'Required scope', 'Target', 'Approval'], toolRows(T), 'No tools reported.')}</div>`);
 };
 const visibleToolNames = () => $$('tr[data-tool]').filter(r => !r.hidden).map(r => r.dataset.toolName);
 I['tool-filter'] = t => {
@@ -1151,8 +1162,14 @@ if (da) da.textContent = q ? `Deselect ${n} shown` : 'Deselect all';
 
 function applyTools(res) {
 const T = tl.tools = arr(res && res.tools, 'tools').length ? arr(res.tools) : tl.tools;
-T.forEach(t => { const box = $(`input[data-change="tool-toggle"][data-name="${CSS.escape(t.name)}"]`); if (box) box.checked = t.enabled !== false; });
-$$('tr.group-row').forEach(r => { const g = r.dataset.group, rows = T.filter(t => (t.category || 'other') === g); const c = $('.muted', r); if (c) c.textContent = `· ${rows.filter(t => t.enabled !== false).length}/${rows.length} on`; });
+T.forEach(t => {
+const name = CSS.escape(t.name);
+const box = $(`input[data-change="tool-toggle"][data-name="${name}"]`);
+if (box) box.checked = toolConfigured(t);
+const exposure = $(`[data-tool-exposure="${name}"]`);
+if (exposure) exposure.innerHTML = String(toolExposure(t));
+});
+$$('tr.group-row').forEach(r => { const g = r.dataset.group, rows = T.filter(t => (t.category || 'other') === g); const c = $('.muted', r); if (c) c.textContent = `· ${rows.filter(toolAdvertised).length}/${rows.length} advertised`; });
 const sum = $('[data-tools-summary]'); if (sum) sum.textContent = toolSummary(T);
 arr(res && res.warnings).forEach(w => toast(w, 'warn', 6000));
 }
@@ -1164,17 +1181,17 @@ return job;
 }
 C['tool-toggle'] = async t => {
 const name = t.dataset.name, on = t.checked;
-try { await toolChange({ changes: { [name]: on } }, `${name} ${on ? 'enabled' : 'disabled'}`); }
+try { await toolChange({ changes: { [name]: on } }, `${name} ${on ? 'allowed' : 'denied'} in tool policy`); }
 catch (e) { t.checked = !on; throw e; }
 };
 A['tools-bulk'] = async t => {
 const on = t.dataset.on === '1', names = visibleToolNames(), all = names.length === tl.tools.length;
-if (!on && all && !await confirmDo('Disable every tool?', H`<p>All <b>${names.length}</b> tools will be hidden from clients and refused until you enable them again. The policy records an explicit deny-all.</p>`, 'Disable all')) return;
-await toolChange(all ? { all: on } : { all: on, names }, `${on ? 'Enabled' : 'Disabled'} ${names.length} tool${names.length === 1 ? '' : 's'}`);
+if (!on && all && !await confirmDo('Disable every tool?', H`<p>The gateway will hide all <b>${names.length}</b> tools from fresh listings and refuse their calls. The policy records an explicit deny-all.</p>`, 'Disable all')) return;
+await toolChange(all ? { all: on } : { all: on, names }, `${on ? 'Allowed' : 'Denied'} ${names.length} tool${names.length === 1 ? '' : 's'}`);
 };
 A['tools-group'] = async t => {
 const on = t.dataset.on === '1', names = $$(`tr[data-tool-group="${CSS.escape(t.dataset.group)}"]`).map(r => r.dataset.toolName);
-await toolChange({ all: on, names }, `${on ? 'Enabled' : 'Disabled'} ${t.dataset.group} tools`);
+await toolChange({ all: on, names }, `${on ? 'Allowed' : 'Denied'} ${t.dataset.group} tools`);
 };
 
 

@@ -16,10 +16,12 @@ import asyncio
 import contextlib
 import contextvars
 import functools
+import hashlib
 import inspect
 import json
 import logging
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -55,6 +57,7 @@ from browser import BrowserAdapter
 from desktop import DesktopAdapter
 from documents import DocumentTools
 from jobs import QuotaExceeded, shell_argv
+from optional_tools import desktop_prerequisite, document_packages
 from policy import ApprovalRequired, PolicyError
 from redaction import redact_text
 from traces import TraceStore
@@ -82,6 +85,7 @@ CTX.controls = SecurityControls(CFG)
 CONTROLS = CTX.controls
 _RESOURCE_ADMISSION_LOCK = threading.RLock()
 MCP_TRACE = contextvars.ContextVar("mcp_trace", default=None)
+MCP_LIST_OBSERVATION = contextvars.ContextVar("mcp_list_observation", default=None)
 
 
 def _trace_stage(stage, **detail):
@@ -1058,27 +1062,87 @@ def _hint(ann: Any, snake: str, default: bool) -> bool:
     return default if value is None else bool(value)
 
 
+def _tool_policy_status(name: str, data: dict) -> tuple[bool, str | None]:
+    """Return the per-tool setting and the reason the gateway hides a tool."""
+    denied = data.get("denied_tools") or []
+    allowed = data.get("allowed_tools") or ["*"]
+    if name in denied or "*" in denied:
+        return False, "Denied by the tool policy."
+    if "*" not in allowed and name not in allowed:
+        return False, "Outside the tool allowlist."
+    category = TOOL_META.get(name, {}).get("category")
+    if category in {"browser", "desktop"} and name != f"{category}_status" and not data.get(f"allow_{category}"):
+        return True, f"The {category} switch is off in policy."
+    return True, None
+
+
 def tool_enabled(name: str) -> bool:
-    """One answer for the dashboard catalog, tools/list visibility and tools/call enforcement."""
-    denied = set(POLICY.data.get("denied_tools") or [])
-    allowed = set(POLICY.data.get("allowed_tools") or ["*"])
-    m = TOOL_META.get(name, {"category": "other"})
-    enabled = name not in denied and "*" not in denied and ("*" in allowed or name in allowed)
-    if m["category"] == "browser" and not POLICY.data.get("allow_browser") and name != "browser_status":
-        enabled = False
-    if m["category"] == "desktop" and not POLICY.data.get("allow_desktop") and name != "desktop_status":
-        enabled = False
-    return enabled
+    """Whether the current gateway policy includes a registered tool in tools/list."""
+    return _tool_policy_status(name, POLICY.data)[1] is None
+
+
+def _tool_readiness(name: str, category: str, advertised: bool, *, browser: dict,
+                    desktop_block: str | None, packages: dict) -> tuple[str, str]:
+    """Report known blockers and local prerequisites without executing operations."""
+    if not advertised:
+        return "blocked", "Current policy hides this tool."
+    if category in {"browser", "desktop"} and name != f"{category}_status":
+        try:
+            (POLICY.check_browser if category == "browser" else POLICY.check_desktop)()
+        except PolicyError:
+            return "blocked", f"The {POLICY.profile} profile blocks {category} actions."
+        if category == "browser":
+            if not browser["dependency_installed"]:
+                return "unavailable", "agent-browser is missing."
+            return "prerequisites_present", "agent-browser found. Actions require a working browser session."
+        if desktop_block:
+            return "unavailable", desktop_block
+        return "unknown", "X11 access and operation dependencies are checked on use."
+    if category in {"files", "documents"}:
+        file_profile = POLICY.profile
+        if file_profile == "locked" or (file_profile == "read-only" and TOOL_META[name]["scope"] == "loopback:write"):
+            return "blocked", f"The local {file_profile} profile blocks this file operation."
+    if name in {"execute", "job_start", "terminal_start"}:
+        allowed, reason = POLICY.shell_enabled("local")
+        if not allowed:
+            return "blocked", reason or "Shell execution is blocked by policy."
+        if name == "terminal_start" and WINDOWS:
+            return "unavailable", "Persistent terminals require POSIX."
+        if not shutil.which(shell_path()):
+            return "unavailable", "The service shell was not found."
+        return "prerequisites_present", "Shell found and policy permits shell access."
+    if category == "fleet" or name in {"job_stop", "terminal_close", "process_kill"}:
+        try:
+            (POLICY.check_fleet if category == "fleet" else POLICY.check_process_control)()
+        except PolicyError as exc:
+            return "blocked", str(exc)
+    if name == "ssh_execute" and CTX.ssh is None:
+        return "unavailable", "The SSH targets module is unavailable."
+    if category == "documents":
+        package = ("python-docx" if name.startswith("docx_") else
+                   "openpyxl" if name.startswith("xlsx_") else "pypdf")
+        if packages[package] is None:
+            return "unavailable", f"{package} is missing."
+        return "prerequisites_present", f"{package} package metadata found."
+    return "unknown", "Readiness depends on the call and its target."
 
 
 def tool_catalog() -> list[dict[str, Any]]:
     manager = getattr(mcp, "_tool_manager", None)
     tools = getattr(manager, "_tools", {}) if manager else {}
+    policy = POLICY.data
+    browser = CTX.browser.status()
+    desktop_block = desktop_prerequisite(CTX.desktop)
+    packages = document_packages()
     out = []
     for name, tool in sorted(tools.items()):
         ann = getattr(tool, "annotations", None)
         m = TOOL_META.get(name, {"scope": "loopback:exec", "category": "other", "target": "local", "network": False, "approval": "none"})
-        enabled = tool_enabled(name)
+        configured, hidden_reason = _tool_policy_status(name, policy)
+        advertised = hidden_reason is None
+        readiness, readiness_reason = _tool_readiness(
+            name, m["category"], advertised, browser=browser, desktop_block=desktop_block, packages=packages)
+        browser_check = browser.get("functional") if name == "browser_open" else None
         out.append({
             "name": name,
             "title": getattr(tool, "title", None) or name,
@@ -1090,7 +1154,17 @@ def tool_catalog() -> list[dict[str, Any]]:
                 "openWorldHint": _hint(ann, "open_world_hint", False),
             },
             **m,
-            "enabled": enabled,
+            "enabled": advertised,  # Legacy field used by the policy API.
+            "registered": True,
+            "configured": configured,
+            "advertised": advertised,
+            "hidden_reason": hidden_reason,
+            "policy_profile": POLICY.profile,
+            "readiness": readiness,
+            "readiness_reason": readiness_reason,
+            "client_authorization": "unknown",
+            "verification": "unknown",
+            "last_adapter_check": browser_check,
         })
     return out
 
@@ -1103,19 +1177,29 @@ _unfiltered_list_tools = mcp.list_tools
 
 async def _policy_filtered_list_tools():
     """Disabled tools are hidden from tools/list, not only refused at tools/call."""
+    registered = await _unfiltered_list_tools()
+    policy = POLICY.data
+    principal = CURRENT_PRINCIPAL.get()
     tools = []
-    for tool in await _unfiltered_list_tools():
-        if tool_enabled(tool.name):
+    for tool in registered:
+        if _tool_policy_status(tool.name, policy)[1] is None:
             required = TOOL_META.get(tool.name, {}).get("scope", "loopback:exec")
             schemes = [{"type": "oauth2", "scopes": [required]}]
             metadata = {**(tool.meta or {}), "securitySchemes": schemes}
             if tool.name == "execute":
-                principal = CURRENT_PRINCIPAL.get()
                 # Only a capability hint. Each invocation still checks the
                 # precise command, target, cwd, scope, approval and sandbox.
                 metadata["loopback/executable"] = bool(
                     principal and principal.has(required) and POLICY.shell_enabled("local")[0])
             tools.append(tool.model_copy(update={"meta": metadata}))
+    observation = MCP_LIST_OBSERVATION.get()
+    if observation is not None:
+        names = "\n".join(sorted(tool.name for tool in tools))
+        observation.update(
+            registered_count=len(registered),
+            advertised_count=len(tools),
+            tool_names_sha256=hashlib.sha256(names.encode()).hexdigest(),
+        )
     return tools
 
 
@@ -1335,6 +1419,8 @@ class McpGate:
                     )
                     return await ctrl_response(scope, receive, send)
 
+        list_observation = {}
+        list_token = MCP_LIST_OBSERVATION.set(list_observation if tool == "tools/list" else None)
         status_code = 200
 
         async def wrapped_send(message):
@@ -1360,6 +1446,7 @@ class McpGate:
             _trace_stage("execution_error", error_type=error)
             raise
         finally:
+            MCP_LIST_OBSERVATION.reset(list_token)
             h = _headers(scope)
             if receipt := SSH_RECEIPT.get():
                 if receipt.get("stage") == "received":
@@ -1369,7 +1456,7 @@ class McpGate:
                     _trace_stage("http_error" if status_code >= 400 else "handler_not_observed", http_status=status_code)
                 AUDIT.record(tool, "ok" if error is None and status_code < 400 else (error or f"http_{status_code}"),
                          duration_ms=int((time.time() - started) * 1000), target=target,
-                         detail={"user_agent": h.get("user-agent", "")[:200]},
+                         detail={"user_agent": h.get("user-agent", "")[:200], **list_observation},
                          principal=principal.display if principal else None, principal_kind=principal.kind if principal else None)
 
 

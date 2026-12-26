@@ -31,22 +31,22 @@ def check_tools(page, passed):
     assert names and len(set(names)) == len(names)
 
     def catalog():
-        return {t["name"]: t["enabled"] for t in api(page, "tools")}
+        return {t["name"]: t["configured"] for t in api(page, "tools")}
 
     def verify(action, requested):
         before = catalog()
         answer = change(page, "policy/tools", action)
         after = catalog()
-        assert after == {t["name"]: t["enabled"] for t in answer["tools"]}
+        assert after == {t["name"]: t["configured"] for t in answer["tools"]}
         assert all(after[n] == before[n] for n in names if n not in requested)
-        for name, enabled in requested.items():
-            if enabled and not after[name]:
-                assert any(name in warning for warning in answer["warnings"])
-            else:
-                assert after[name] == enabled, name
+        for name, configured in requested.items():
+            assert after[name] == configured, name
         page.wait_for_function("""state=>Array.from(document.querySelectorAll('input[data-change=tool-toggle]'))
             .every(e=>e.checked===state[e.dataset.name])""", arg=after)
-        assert page.locator("[data-tools-summary]").inner_text().startswith(f"{sum(after.values())} of {len(names)}")
+        advertised = sum(t["advertised"] for t in answer["tools"])
+        summary = page.locator("[data-tools-summary]").inner_text()
+        assert f"{sum(after.values())} allowed by tool policy" in summary
+        assert f"{advertised} advertised in tools/list" in summary
 
     original = catalog()
     for name in names:

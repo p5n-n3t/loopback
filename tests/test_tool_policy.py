@@ -5,9 +5,11 @@ Regression for the confirmed defect where sequential checkbox changes discarded 
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from helpers import fresh_config_dir, load_server, rpc
 
@@ -31,7 +33,10 @@ class ToolPolicyTests(unittest.TestCase):
         cls.client_cm.__exit__(None, None, None)
 
     def setUp(self):
-        self.c.put("/api/admin/policy", json={"allowed_tools": ["*"], "denied_tools": []}, headers=self.csrf)
+        self.c.put("/api/admin/policy", json={
+            "profile": "restricted", "allowed_tools": ["*"], "denied_tools": [],
+            "allow_browser": False, "allow_desktop": False,
+        }, headers=self.csrf)
 
     def usable(self) -> list[str]:
         """Tools that policy alone controls (browser/desktop tools stay gated by their category switch)."""
@@ -142,6 +147,57 @@ class ToolPolicyTests(unittest.TestCase):
         on_disk = json.loads((Path(self.cfg) / "policy.json").read_text())
         self.assertEqual(sorted(on_disk["denied_tools"]), names)
         self.assertEqual(on_disk["allowed_tools"], ["*"])
+
+    def test_catalog_and_list_distinguish_policy_from_dependencies(self):
+        baseline = self.listed()
+        before = {t["name"]: t for t in self.c.get("/api/admin/tools").json()}
+        self.assertEqual({t["name"] for t in before.values() if t["advertised"]}, baseline)
+        optional = {t["name"] for t in before.values()
+                    if t["category"] in {"browser", "desktop"} and not t["name"].endswith("_status")}
+        self.assertEqual(set(before) - baseline, optional)
+        self.assertIn("browser_status", baseline)
+        self.assertIn("desktop_status", baseline)
+        self.assertTrue(before["browser_open"]["configured"])
+        self.assertFalse(before["browser_open"]["advertised"])
+
+        response = self.c.put("/api/admin/policy", json={"allow_browser": True, "allow_desktop": True}, headers=self.csrf)
+        self.assertEqual(response.status_code, 200, response.text)
+        with patch.object(self.server.CTX.browser, "_which", return_value=None), \
+                patch.object(self.server.CTX.desktop, "status", side_effect=AssertionError("catalog probed desktop")):
+            after = {t["name"]: t for t in self.c.get("/api/admin/tools").json()}
+        self.assertEqual(self.listed(), set(before))
+        self.assertTrue(after["browser_open"]["registered"])
+        self.assertTrue(after["browser_open"]["advertised"])
+        self.assertEqual(after["browser_open"]["readiness"], "unavailable")
+        self.assertEqual(after["browser_open"]["client_authorization"], "unknown")
+        self.assertEqual(after["browser_open"]["verification"], "unknown")
+        narrowed = self.change({"changes": {"browser_open": False}})["tools"]
+        self.assertEqual({t["name"] for t in narrowed if t["advertised"]}, self.listed())
+        self.assertNotIn("browser_open", self.listed())
+
+    def test_profile_blocks_execution_without_hiding_configured_tools(self):
+        res = self.c.put("/api/admin/policy", json={"profile": "read-only", "allow_browser": True}, headers=self.csrf)
+        self.assertEqual(res.status_code, 200, res.text)
+        catalog = {t["name"]: t for t in self.c.get("/api/admin/tools").json()}
+        listing = self.listed()
+        for name in ("browser_open", "process_kill", "write_file", "docx_replace_text"):
+            with self.subTest(name=name):
+                self.assertIn(name, listing)
+                self.assertTrue(catalog[name]["advertised"])
+                self.assertEqual(catalog[name]["readiness"], "blocked")
+                self.assertEqual(catalog[name]["policy_profile"], "read-only")
+
+    def test_tools_list_audit_observes_names_without_inferring_client_permissions(self):
+        names = self.listed()
+        value, _ = self.server.AUTH.create_api_token("read only", ["loopback:read"], ttl_seconds=3600, created_by="tests")
+        res = rpc(self.c, {"Authorization": "Bearer " + value}, "tools/list")
+        self.assertEqual(res.status_code, 200, res.text)
+        self.assertEqual({t["name"] for t in res.json()["result"]["tools"]}, names)
+        entry = next(event for event in self.server.AUDIT.recent() if event["tool"] == "tools/list")
+        self.assertEqual(entry["detail"]["registered_count"], len(self.tools()))
+        self.assertEqual(entry["detail"]["advertised_count"], len(names))
+        fingerprint = hashlib.sha256("\n".join(sorted(names)).encode()).hexdigest()
+        self.assertEqual(entry["detail"]["tool_names_sha256"], fingerprint)
 
     def test_browser_tools_warn_when_category_gate_is_off(self):
         browser = [t["name"] for t in self.c.get("/api/admin/tools").json() if t["category"] == "browser" and t["name"] != "browser_status"]

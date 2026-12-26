@@ -98,3 +98,17 @@ test('bulk actions send all for the unfiltered table and names for a filtered on
   h.settle(2, { denied: ['*'] });
   await g;
 });
+
+test('view distinguishes configured tools from the current gateway catalog', async () => {
+  const tools = [
+    { name: 'browser_open', configured: true, advertised: false, readiness: 'blocked',
+      hidden_reason: 'The browser switch is off in policy.', policy_profile: 'restricted' },
+    { name: 'browser_status', configured: true, advertised: true, readiness: 'unknown' },
+  ];
+  const h = harness({ serverTools: tools, respond });
+  const html = await h.open();
+  assert.match(html, /2 registered · 2 allowed by tool policy · 1 advertised in tools\/list · restricted profile/);
+  assert.match(html, /data-name="browser_open" checked/);
+  assert.match(html, /The browser switch is off in policy/);
+  assert.match(html, /Client authorization and end-to-end execution are unverified/);
+});
