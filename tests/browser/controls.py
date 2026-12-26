@@ -131,17 +131,6 @@ def check_shell(page, passed):
     page.locator('[data-change="sandbox-enforcement"]:checked:enabled').wait_for()
     assert api(page, "config")["sandbox"] == prior
     passed("sandbox-enforcement")
-    ack = page.locator('[data-change="ack"]')
-    ack.click()
-    cancel(page, "Allow unconfined shell?")
-    assert api(page, "config")["sandbox"] == prior
-    ack.click()
-    change(page, "config", page.locator("#dlg [type=submit]").click, "PUT")
-    page.locator('[data-change="ack"]:checked:enabled').wait_for()
-    assert api(page, "config")["sandbox"]["acknowledge_unenforced"]
-    change(page, "config", ack.click, "PUT")
-    assert api(page, "config")["sandbox"] == prior
-    passed("ack")
     with page.expect_response(lambda r: r.url.endswith("/api/admin/approvals")) as response:
         page.locator('[data-act="appr-reload"]').click()
     assert response.value.ok
@@ -191,6 +180,14 @@ def check_local(page, passed):
     passed("shellcwd")
 
 
+def navigate(page, route):
+    link = page.locator(f'#nav [data-route="{route}"]')
+    group = link.locator("xpath=parent::details[not(@open)]/summary")
+    if group.count():
+        group.click()
+    link.click()
+
+
 def ready(page, route):
     name = "" if route == "overview" else route
     page.locator(f'#nav [data-route="{name}"][aria-current="page"]').wait_for(state="attached")
@@ -213,7 +210,7 @@ def check_links(page, route, report):
         if "target=local" in href:
             assert page.locator("#f_target").input_value() == "local"
         original = "" if route == "overview" else route
-        page.locator(f'#nav [data-route="{original}"]').click()
+        navigate(page, original)
         ready(page, route)
         item.update(verdict="PASS", reason="clicked, inspected destination and returned")
 
@@ -266,7 +263,7 @@ def run_checks(page, route, report, external=None):
         import traceback
         traceback.print_exc()
         report["checks"].append({"route": route, "case": "links", "verdict": "FAIL", "error": type(exc).__name__})
-        page.locator(f'#nav [data-route="{"" if route == "overview" else route}"]').click()
+        navigate(page, "" if route == "overview" else route)
         ready(page, route)
     fn = external or {"topology": check_topology, "tools": check_tools, "shell": check_shell, "backup": check_backup,
           "local": check_local, "settings": check_settings}.get(route)

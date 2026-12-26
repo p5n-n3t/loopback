@@ -29,31 +29,34 @@
 <div class="layout">
   <nav id="nav" class="nav" aria-label="Sections">
     <a class="workspace-brand" href="#/" aria-label="Loopback overview" data-testid="brand"><img class="brand-symbol" src="/admin/static/loopback-symbol.png" alt="" width="36" height="36"><span><img class="brand-wordmark" src="/admin/static/loopback-wordmark.png" alt="Loopback" height="32"><small class="brand-url" title="Dashboard address">{{HOST}}</small></span></a>
-    <label class="nav-search"><span aria-hidden="true">⌕</span><input type="search" placeholder="Find a section" aria-label="Find a section" data-input="nav-search"></label>
-    <div class="nav-group">Workspace</div>
     <a href="#/" data-route="">Overview</a>
-    <a href="#/topology" data-route="topology">Topology</a>
-    <a href="#/local" data-route="local">Local machine</a>
-    <a href="#/services" data-route="services">Services &amp; tunnels</a>
-    <a href="#/fleet" data-route="fleet" title="Loopback Nodes and SSH targets">Fleet</a>
-    <div class="nav-group">Access</div>
-    <a href="#/filesystem" data-route="filesystem">Filesystem</a>
-    <a href="#/shell" data-route="shell">Shell</a>
-    <a href="#/tools" data-route="tools">MCP tools</a>
-    <a href="#/auth" data-route="auth">Authentication</a>
-    <div class="nav-group">Network</div>
+    <details><summary>Connections</summary>
+    <a href="#/topology" data-route="topology">Network map</a>
+    <a href="#/fleet" data-route="fleet">Remote machines</a>
+    <a href="#/services" data-route="services">Services</a>
     <a href="#/cloudflare" data-route="cloudflare">Public tunnels</a>
     <a href="#/tailscale" data-route="tailscale">Tailscale</a>
-    <a href="#/ssh" data-route="ssh">SSH config</a>
-    <div class="nav-group">Maintain</div>
-    <a href="#/jobs" data-route="jobs" title="Background jobs and Persistent terminals">Jobs</a>
+    <a href="#/ssh" data-route="ssh">SSH</a>
+    </details>
+    <a href="#/tools" data-route="tools">Tools</a>
+    <details><summary>Security</summary>
+    <a href="#/shell" data-route="shell">System isolation</a>
+    <a href="#/filesystem" data-route="filesystem">Accessible folders</a>
+    <a href="#/auth" data-route="auth">Connected apps</a>
+    <a href="#/security" data-route="security">Protection & events</a>
+    </details>
+    <details><summary>Activity</summary>
     <a href="#/traces" data-route="traces">Execution traces</a>
-    <a href="#/logs" data-route="logs" title="Doctor, logs, Recent MCP activity">Logs &amp; diagnostics</a>
-    <a href="#/security" data-route="security">Security</a>
-    <a href="#/backup" data-route="backup">Backup &amp; recovery</a>
+    <a href="#/jobs" data-route="jobs">Jobs & terminals</a>
+    <a href="#/logs" data-route="logs">Logs & diagnostics</a>
+    </details>
+    <details><summary>Settings</summary>
+    <a href="#/settings" data-route="settings">General</a>
+    <a href="#/local" data-route="local">This machine</a>
     <a href="#/updates" data-route="updates">Updates</a>
-    <a href="#/settings" data-route="settings">Settings</a>
-    <div class="nav-foot"><a href="#/welcome" data-route="welcome">Setup wizard</a></div>
+    <a href="#/backup" data-route="backup">Backups</a>
+    <a href="#/welcome" data-route="welcome">Setup</a>
+    </details>
   </nav>
   <div class="scrim" id="scrim" hidden></div>
   <main id="main" class="main" tabindex="-1">

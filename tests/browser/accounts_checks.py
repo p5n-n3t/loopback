@@ -4,7 +4,7 @@ from __future__ import annotations
 import hashlib
 from contextlib import contextmanager
 
-from controls import api, change, cancel, ready
+from controls import navigate, api, change, cancel, ready
 
 _TOKEN_NAME = "acct-browser-token"
 _REJECTED = "acct-noscope"
@@ -57,9 +57,9 @@ def _posts(page, suffix, method="POST"):
 
 def _show_auth(page):
     nav = page.locator('#nav [data-route="auth"]')
-    nav.wait_for()
+    nav.wait_for(state="attached")
     if nav.get_attribute("aria-current") != "page":
-        nav.click()
+        navigate(page, "auth")
     ready(page, "auth")
 
 

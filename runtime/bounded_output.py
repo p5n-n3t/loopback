@@ -22,7 +22,7 @@ interrupted at all; (2) the fd slot freed by os.close() can immediately be
 reused by any concurrent open(), so a later pipe.close() from main would
 then close the wrong resource.
 
-On POSIX each reader sets its fd to O_NONBLOCK and loops with select(),
+On POSIX each reader sets its fd to O_NONBLOCK and loops with poll(),
 polling a ``threading.Event`` every ``_POLL_INTERVAL`` seconds so it exits
 promptly when the main thread signals it.  The thread closes its own fd in
 its finally block.
@@ -79,7 +79,7 @@ def _drain_posix(
     stop_event: threading.Event,
     deadline: float,
 ) -> tuple[bytes, bool]:
-    """POSIX reader: non-blocking fd + select loop.
+    """POSIX reader: non-blocking fd + poll loop.
 
     Thread owns *pipe* and closes it.  Main thread must not touch *pipe*.
     """
@@ -96,6 +96,11 @@ def _drain_posix(
     over_limit = False
 
     try:
+        # select() rejects fds >= FD_SETSIZE, prematurely closing the pipe
+        # and killing writers with SIGPIPE on busy gateways.
+        poller = _select_mod.poll() if hasattr(_select_mod, "poll") else None
+        if poller is not None:
+            poller.register(fd, _select_mod.POLLIN)
         while True:
             if stop_event.is_set():
                 if not over_limit:
@@ -108,9 +113,11 @@ def _drain_posix(
                 break
 
             try:
-                readable, _, _ = _select_mod.select(
-                    [fd], [], [], min(_POLL_INTERVAL, remaining)
-                )
+                wait = min(_POLL_INTERVAL, remaining)
+                if poller is not None:
+                    readable = poller.poll(max(1, int(wait * 1000)))
+                else:
+                    readable, _, _ = _select_mod.select([fd], [], [], wait)
             except (ValueError, OSError):
                 break
             if not readable:

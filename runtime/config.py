@@ -299,7 +299,13 @@ def validate(cfg: dict[str, Any]) -> list[str]:
     origins = auth.get("allowed_origins")
     if not isinstance(origins, list) or any(not isinstance(o, str) or not o.startswith(("https://", "http://localhost", "http://127.0.0.1")) for o in origins):
         errors.append("auth.allowed_origins must be a list of https:// origins (or localhost http origins)")
-    sb = cfg.get("sandbox") or {}
+    sb = cfg.get("sandbox", {})
+    if not isinstance(sb, dict):
+        errors.append("sandbox must be an object")
+        sb = {}
+    for flag in ("require_enforcement", "acknowledge_unenforced", "allow_tmp"):
+        if flag in sb and not isinstance(sb[flag], bool):
+            errors.append(f"sandbox.{flag} must be a boolean")
     if sb.get("backend") not in {"auto", "landlock", "bwrap", "sandbox-exec", "none"}:
         errors.append("sandbox.backend must be auto, landlock, bwrap, sandbox-exec or none")
     mt = cfg.get("maintenance") or {}
@@ -516,14 +522,17 @@ class ConfigStore:
             except OSError:
                 pass
 
-    def rollback(self) -> dict[str, Any]:
+    def rollback(self, *, preserve_isolation: bool = False) -> dict[str, Any]:
         """Restore the newest configuration backup."""
         with self._lock:
             backups = sorted(self.backup_dir.glob("config-*.json"))
             if not backups:
                 raise FileNotFoundError("no configuration backups available")
             raw = json.loads(backups[-1].read_text(encoding="utf-8"))
-            errors = validate(_deep_merge(default_config(), raw))
+            restored = _deep_merge(default_config(), raw)
+            if preserve_isolation and restored["sandbox"] != self.data["sandbox"]:
+                raise ValueError("This backup changes system isolation. Review isolation in Security first.")
+            errors = validate(restored)
             if errors:
                 raise ValueError("backup is invalid: " + "; ".join(errors))
             self._write_atomic(self.path, json.dumps(raw, indent=2, sort_keys=True) + "\n")

@@ -260,7 +260,7 @@ if (panel.isOpen()) { panel.close(); e.preventDefault(); } else if (doc.body.cla
 });
 A['panel-close'] = () => panel.close();
 A.refresh = () => refresh();
-I['nav-search'] = t => { $$('#nav a[data-route]').forEach(a => { a.hidden = !a.textContent.toLowerCase().includes(t.value.toLowerCase()); }); };
+
 A.go = t => { location.hash = t.dataset.href; };
 
 
@@ -277,6 +277,20 @@ doc.body.classList.toggle('nav-open', open); $('#scrim').hidden = !open;
 $('#navToggle').setAttribute('aria-expanded', String(open));
 }
 
+
+// Rows also change outside route renders (filters, traces, polling).
+function labelRows(root) {
+for (const row of root.querySelectorAll('.tw tbody > tr:not([data-labelled])')) {
+const table = row.closest('table'), heads = table.tHead?.rows[0]?.cells;
+if (!heads || row.cells.length !== heads.length) continue;
+Array.from(row.cells).forEach((cell,i) => { cell.dataset.label = heads[i].textContent.trim(); });
+row.dataset.labelled = '';
+table.classList.add('stack');
+}
+}
+new MutationObserver(changes => {
+if (changes.some(c => Array.from(c.addedNodes).some(n => n.nodeType === 1))) labelRows(doc);
+}).observe(doc.body, {childList:true, subtree:true});
 
 const state = { session: null, identity: null, panelReturn: null, onPanelClose: null };
 const views = {};
@@ -298,6 +312,7 @@ return { name: (i < 0 ? h : h.slice(0, i)).split('/')[0], params: new URLSearchP
 function stamp() { $('#lastUpdated').textContent = 'updated ' + new Date().toLocaleTimeString(); }
 async function route() {
 const { name, params } = parseHash();
+if (cur?.name !== name) window.scrollTo(0,0);
 clearTimeout(pollT); pollFn = null; state.onPanelClose = null; panel.close(); setNav(false);
 const my = ++seq, main = $('#main');
 cur = {
@@ -307,8 +322,10 @@ poll(ms, fn) { if (my !== seq) return; pollFn = fn; pollMs = ms; schedule(); },
 };
 $$('#nav a[data-route]').forEach(a => { const on = a.dataset.route === name; a.classList.toggle('active', on); on ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'); });
 const navA = $(`#nav a[data-route="${CSS.escape(name)}"]`);
+const group = navA?.closest('details');
+$$('#nav details').forEach(d => { d.open = d === group; });
 doc.title = (navA ? navA.textContent + ' · ' : '') + 'Loopback';
-$('#routeTitle').textContent = navA ? navA.textContent : 'Overview';
+$('#routeTitle').textContent = group ? group.firstElementChild.textContent + ' / ' + navA.textContent : 'Loopback';
 main.innerHTML = '<div class="card skeleton" aria-busy="true"><span class="spin"></span> Loading…</div>';
 try { await (views[name] || notFound)(cur); if (my === seq) stamp(); }
 catch (e) {
@@ -432,34 +449,28 @@ ${rateBar('↓ in', ss.key === 'measured' ? m.rx_per_second : null, maxMcp, rs)}
 }
 views[''] = async v => {
 const load = async quiet => {
-const [o, audit, fleet] = await Promise.all([api('/api/admin/overview', { quiet }), soft('/api/admin/audit?limit=8'), get('/api/admin/workers')]);
+const [o, fleet] = await Promise.all([api('/api/admin/overview', { quiet }), get('/api/admin/workers', quiet)]);
 if (!v.alive()) return;
-v.render(overview(o, arr(audit, 'rows', 'events', 'items'), fleet)); stamp();
+v.render(overview(o, arr(o.recent).slice(0, 8), fleet)); stamp();
 };
-await load(false); v.poll(5000, load);
+await load(false); v.poll(15000, load);
 };
 function overview(o, audit, fleet) {
-const W = fleet.workers || [], B = fleet.bindings || [], local = W.find(w => w.target === 'local') || {};
-const live = W.filter(w => w.status === 'healthy');
-const running = W.flatMap(w => w.bindings || []).filter(b => b.running);
-const mem = live.reduce((sum, w) => sum + (w.worker.rss_bytes || 0), 0);
-const measured = live.filter(w => (w.rates || {}).state === 'measured');
-const sumRate = key => measured.some(w => w.worker[key] != null) ? measured.reduce((sum, w) => sum + (w.worker[key] || 0), 0) : null;
-const rx = sumRate('rx_per_second'), tx = sumRate('tx_per_second');
-const rateText = v => v == null ? (live.length ? 'first sample' : '—') : v === 0 ? '0 KB/s' : kbs(v);
-const metric = (title, number, detail, tone, glyph) => H`<section class="card c3 summary-stat"><div class="row"><span class="metric-icon ${tone}" aria-hidden="true">${raw(glyph)}</span><b>${title}</b></div><div class="summary-value">${number}<small>${detail}</small></div></section>`;
-return H`${head('Overview', 'Your services, wherever they run.', H`<span class="live-label">${dot('healthy')} Refreshes every 5s</span><a class="btn primary" href="#/services?new=1">+ New service</a>`)}
+const W = fleet.workers || [], B = fleet.bindings || [], sb = o.sandbox || {};
+return H`${head('Overview', (o.identity?.hostname || 'This machine') + ' · Loopback ' + o.version, lnk('#/services?new=1','+ New service','primary'))}
 <div class="grid overview-grid" data-testid="fleet-overview">
-${metric('Connected workers', live.length, 'of ' + W.length + ' registered', 'green', ICON.machine)}
-${metric('Running services', running.length, B.length + ' configured', 'blue', ICON.services)}
-${metric('MCP payload', rateText(rx), '↑ ' + rateText(tx) + ' out · ' + (measured.length ? measured.length + ' measured' : 'no measured interval yet'), 'purple', ICON.traffic)}
-${metric('Loopback memory', bytes(mem), 'RSS across connected workers', 'rose', ICON.memory)}
-${card('Workers', H`<p class="section-desc">Whole-host CPU and memory first; Loopback’s own processes and their children are attributed separately underneath. Network bars are KB/s over the last interval, scaled to the busiest worker shown.</p>${workerCards(W)}`, {cls: 'c12', actions: lnk('#/fleet', 'Manage workers')})}
+<div class="c12 row overview-state">
+${badge(o.policy?.profile || 'Unknown policy')}
+${sb.active ? badge(sb.backend + ' isolation','ok') : badge('No system isolation','bad')}
+${lnk('#/shell',o.approvals?.length ? o.approvals.length + ' pending approvals' : 'Review access')}
+${lnk('#/auth',(o.auth?.oauth_clients ?? 0) + ' connected apps')}
+</div>
+${(o.alerts || []).map(a=>H`<div class="c12">${al(a.level==='error'?'critical':'warning', '', a.message, a.action?.startsWith('#/') ? lnk(a.action,'Review') : '')}</div>`)}
+${card('Machines', workerCards(W), {cls:'c12',actions:lnk('#/topology','Connections')})}
 ${card('Service routes', table(['Service', 'Worker', 'Transport', 'Exposure', 'State'], B.map(b => {
 const owner = W.find(w => w.target === b.target), status = owner?.bindings?.find(x => x.name === b.name);
 return H`<tr><td><a href="#/services?edit=${enc(b.name)}"><b>${b.name}</b></a></td><td>${b.target}</td><td>${b.transport.toUpperCase()}</td><td>${badge(b.exposure, b.exposure.includes('funnel') || b.exposure === 'cloudflare' ? 'warn' : 'info')}</td><td>${owner?.status !== 'healthy' ? st('unreachable') : st(status?.running ? 'healthy' : 'disconnected')}</td></tr>`;
-}), 'No services yet. Add an HTTP endpoint or a stdio MCP command, then choose its worker.'), {cls: 'c7', actions: lnk('#/services', 'View all')})}
-${card('Controller', H`<p class="section-desc">${o.identity?.hostname || ''} · Loopback ${o.version || ''}</p>${kv([['Local shell', lnk('#/shell', 'Review access')], ['Host CPU', per(local.host?.cpu_percent)], ['Host memory', bytes(local.host?.memory_used) + ' / ' + bytes(local.host?.memory_total)], ['Loopback CPU', per(local.worker?.cpu_percent)], ['Loopback RSS', bytes(local.worker?.rss_bytes)], ['Endpoint protection', o.shield ? (o.shield.enabled ? badge((o.shield.blocked_now || []).length ? (o.shield.blocked_now || []).length + ' blocked' : 'active', (o.shield.blocked_now || []).length ? 'bad' : 'ok') : badge('off', 'off')) : null], ['OAuth clients', o.auth?.oauth_clients ?? 0], ['Policy', o.policy?.profile || '—']])}<hr class="sep"><p class="small muted">Remote services keep running when local shell access is disabled. SSH is used for worker control; MCP traffic goes to each worker directly.</p>`, {cls: 'c5', actions: lnk('#/topology', 'Topology ↗')})}
+}), 'No services yet. Add an HTTP endpoint or a stdio MCP command, then choose its worker.'), {cls: 'c12', actions: lnk('#/services', 'View all')})}
 ${card('Recent activity', auditTable(audit), {cls:'c12', actions:lnk('#/logs', 'View all')})}
 </div>`;
 }
@@ -480,7 +491,7 @@ v.render(H`${head('Local machine', 'The gateway machine, as the service user see
 ${card('Identity', safeKv(Object.fromEntries(flat)))}
 ${card('Host facts', id && id.host_facts ? safeKv(id.host_facts) : H`<div class="empty">No host facts reported.</div>`)}
 ${card('Effective permissions', permsHtml(perm, perm.sandbox), { cls: 'c6', actions: H`${lnk('#/filesystem', 'Filesystem')}${lnk('#/shell', 'Shell')}` })}
-${card('Sandbox', H`${sandboxHtml(perm.sandbox)}<div class="row"><button class="primary sm" data-act="selftest">Run self-test</button></div><div id="selftest"></div>`)}
+${card('System isolation', H`${lnk('#/shell','Manage isolation')}<div class="row"><button class="primary sm" data-act="selftest">Run self-test</button></div><div id="selftest"></div>`)}
 ${card('Shell & initial directory', H`<form data-form="shellcwd">${errBox}
 ${fld('Shell', 'f_shell', inp('shell', cfg.shell, { ph: id.effective_shell || id.shell || 'auto-detect' }), 'Shell for commands, jobs and terminals. Empty = auto-detect.')}
 ${fld('Initial working directory', 'f_initial_cwd', inp('initial_cwd', cfg.initial_cwd, { ph: id.initial_cwd || id.home || '~' }), 'Leave empty to start in the service user\'s home directory.')}
@@ -503,7 +514,7 @@ views.fleet = async v => {
 const [nodes, ssh, workers] = await Promise.all([get('/api/admin/nodes'), soft('/api/admin/ssh'), get('/api/admin/workers')]);
 const N = arr(nodes, 'nodes'), S = arr(ssh, 'targets', 'ssh');
 const edit = v.params.get('edit'), e = N.find(n => n.name === edit) || {};
-v.render(H`${head('Fleet', 'Machines this gateway routes to. Credentials are write-only.', H`<a class="btn sm" href="#/topology">Topology</a>`)}
+v.render(H`${head('Remote machines', 'Machines this gateway routes to. Credentials are write-only.', H`<a class="btn sm" href="#/topology">Topology</a>`)}
 <div class="grid">
 ${card('Worker health', H`<p class="section-desc">Install a small worker over SSH to run services on that machine. No public control port is opened.</p><div id="fleet-health">${workerCards(workers.workers || [])}</div><div class="row">${S.map(t => H`<button class="sm" data-act="install-worker" data-target="${t.name}">Install / update ${t.name}</button>`)}</div>`, 'c12')}
 ${card('Nodes', table(['', 'Name', 'Display name', 'URL', 'Kind', 'Group', 'State', 'Last probe', ['', 'act']], N.map(n => {
@@ -1001,11 +1012,11 @@ fs.denied = (tp && tp.denied_roots ? tp.denied_roots : arr(perm.denied_roots)).s
 fs.perm = perm;
 const targets = ['local', ...arr(ssh, 'targets').map(s => s.name), ...arr(nodes, 'nodes').map(n => n.name)];
 if (!targets.includes(target)) targets.push(target);
-v.render(H`${head('Filesystem', 'Locations MCP clients may read or write. Everything else is denied.', H`<label for="fsTarget" class="muted">Target</label><select id="fsTarget" data-change="fs-target">${targets.map(t => opt(t, target, t === 'local' ? 'local (this machine)' : t))}</select>`)}
+v.render(H`${head('Accessible folders', 'Locations MCP clients may read or write. Everything else is denied.', H`<label for="fsTarget" class="muted">Target</label><select id="fsTarget" data-change="fs-target">${targets.map(t => opt(t, target, t === 'local' ? 'local (this machine)' : t))}</select>`)}
 ${al('info', 'Other locations: Denied', H`Only the allowed roots below are reachable on <b>${target}</b>; denied roots win over allowed roots.`, H`${enforcement(perm, perm.sandbox)}`)}
 ${perm.sandbox && !perm.sandbox.active && target === 'local' ? al('warning', 'Path checks only', H`File tools check paths, but shell commands are not OS-confined. ${perm.sandbox.reason || ''}`, H`<a class="btn sm" href="#/local">Sandbox</a>`) : ''}
 ${target !== 'local' ? H`<div class="alert ${fs.override ? 'info' : 'warning'}"><span>${fs.override ? 'This target has its own permission override.' : 'No override yet: saving creates one for this target only.'}</span>${fs.override ? H`<button class="sm danger" data-act="fs-drop">Remove override</button>` : ''}</div>` : ''}
-<div class="grid">${card('Allowed roots', H`<div id="fsRoots"></div>
+<div class="grid">${card('Accessible folders', H`<div id="fsRoots"></div>
 <hr class="sep"><form data-form="fs-add" class="row" autocomplete="off"><input id="fsPath" name="path" class="grow" placeholder="${target === 'local' ? '~/projects or /srv/data' : '/home/user/app'}" data-input="fs-validate" aria-label="Path to allow" required>
 <select name="mode" aria-label="Access mode"><option value="rw">read/write</option><option value="ro">read-only</option></select><button type="submit">Add path</button></form><div id="fsVal" class="small" aria-live="polite"></div>`, 'c7')}
 ${card('Denied roots', H`<p class="small muted">One path per line. Credentials (SSH, cloud, Loopback config) are denied by default.</p><textarea id="fsDenied" aria-label="Denied roots" spellcheck="false">${fs.denied.join('\n')}</textarea>`, 'c5')}
@@ -1060,20 +1071,17 @@ await del('/api/admin/permissions/' + enc(fs.target)); done('Override removed');
 views.shell = async v => {
 const [prof, perm, policy, appr, cfg] = await Promise.all([get('/api/admin/policy/profiles'), get('/api/admin/permissions?target=local'), get('/api/admin/policy'), soft('/api/admin/approvals'), get('/api/admin/config')]);
 const profiles = (prof && prof.profiles) || {}, aliases = (prof && prof.aliases) || {};
-const curP = aliases[policy.profile] || policy.profile, sb = perm.sandbox || {}, ack = !!((cfg.sandbox || {}).acknowledge_unenforced);
+const curP = aliases[policy.profile] || policy.profile, sb = perm.sandbox || {}, isolated = cfg.sandbox?.backend !== 'none';
 const flag = (k, t, d) => H`<label class="switch"><span><b>${t}</b><small>${d}</small></span><input type="checkbox" data-change="policy-flag" data-key="${k}"${chk(policy[k])} aria-label="${t}"></label>`;
-v.render(H`${head('Shell', 'Choose how much an MCP client may do with commands on this machine.')}
+v.render(H`${head('System isolation', 'Folder rules apply to file tools. Commands need system isolation to enforce filesystem limits.')}
 <div class="grid">${Object.entries(profiles).map(([name, p]) => H`<section class="card c4 ${name === curP ? 'sel' : ''}"><div class="card-head"><h2>${p.title || name}</h2>${name === curP ? badge('active', 'accent') : ''}</div>
 <p class="muted">${p.summary || ''}</p><div class="chips">${p.allow_shell === false ? badge('no shell', 'off') : p.allow_shell ? badge('shell') : ''}${p.file_mode ? badge('files: ' + p.file_mode) : ''}${p.approvals ? badge('approvals: ' + p.approvals) : ''}${p.sandbox_required ? badge('sandbox required', 'info') : ''}</div>
 ${name === curP ? '' : H`<div class="row end"><button class="sm" data-act="set-profile" data-name="${name}" data-title="${p.title || name}">Use ${p.title || name}</button></div>`}</section>`)}
 ${card('Effective permissions', H`${permsHtml(perm, sb)}<p class="small muted">Profile + switches + what the OS sandbox enforces.</p>`)}
-${card('Capabilities', H`${flag('allow_process_control', 'Process control', 'List and signal processes owned by the service user.')}${flag('allow_fleet', 'Fleet routing', 'Route MCP calls to registered nodes and SSH targets.')}${flag('allow_browser', 'Browser automation', 'Optional headless browser adapter.')}${flag('allow_desktop', 'Desktop automation', 'Native keyboard, mouse and screenshots.')}`)}
-${card('Execution security', H`${sandboxHtml(sb)}
-<label class="switch"><span><b>OS sandbox enforcement</b><small>On: automatic OS confinement. Off: commands run with the service account's normal OS privileges, including its existing sudo rights.</small></span><input type="checkbox" data-change="sandbox-enforcement"${chk((cfg.sandbox || {}).backend !== 'none')} aria-label="OS sandbox enforcement"></label>
+${card('Capabilities', H`${flag('allow_process_control', 'Process control', 'List and signal processes owned by the service user.')}${flag('allow_fleet', 'Remote machines', 'Route MCP calls to registered nodes and SSH targets.')}${flag('allow_browser', 'Browser automation', 'Optional headless browser adapter.')}${flag('allow_desktop', 'Desktop automation', 'Native keyboard, mouse and screenshots.')}`)}
+${card('System isolation', H`${sandboxHtml(sb)}
+<label class="switch"><span><b>Isolate new commands</b><small>On: automatic OS confinement. Off: commands run with the service account's normal OS privileges, including its existing sudo rights.</small></span><input type="checkbox" data-change="sandbox-enforcement"${chk(isolated)} aria-label="Isolate new commands"></label>
 <p class="small muted">${sb.backend === 'landlock' ? 'Landlock sets NoNewPrivileges and prevents sudo elevation.' : sb.active ? 'An active sandbox can constrain privilege elevation.' : 'No OS confinement. Sudo still depends on the operating system’s authorization.'} Changes apply to newly launched processes; existing jobs and terminals retain their previous execution context.</p>`, 'c6')}
-${card('Unenforced shell acknowledgement', H`${sb.active ? H`<div class="alert ok"><span>The OS sandbox (${sb.backend}) is active; no acknowledgement is needed.</span></div>` :
-al('critical', 'No OS sandbox is active.', H`Acknowledging lets restricted profiles run shell commands <b>without confinement</b>: they can touch anything the service user can. Prefer bubblewrap or Landlock.`)}
-<label class="check"><input type="checkbox" data-change="ack"${chk(ack)}> <span>I understand shell commands may run without OS confinement on this machine<small>Writes <code>sandbox.acknowledge_unenforced</code></small></span></label>`, { cls: 'c6', id: 'ack' })}
 ${card('Pending approvals', H`<p class="small muted">Review the complete command before deciding. An approval binds the exact command, working directory, target and caller.</p>${approvalsTable(arr(appr, 'approvals'))}`, { cls: 'c12', actions: H`<button class="sm" data-act="appr-reload">Refresh</button>` })}
 ${card('Approval history', H`<div id="appr-history" aria-live="polite"><div class="empty">Loading history…</div></div>`, 'c12')}</div>`);
 loadApprHistory();
@@ -1090,18 +1098,11 @@ const enabled = t.checked;
 if (!enabled && !await modal({title: 'Disable OS sandbox?', danger: true, typed: 'DISABLE SANDBOX', ok: 'Disable sandbox', body: H`<p>New shell commands, jobs and terminals will run without OS filesystem confinement. They can access anything the service account can access, and may use its existing sudo rights. This also removes kernel protection of denied paths. MCP authentication and command policy remain in effect. Only proceed on a machine you deliberately administer.</p>`})) { t.checked = true; return; }
 t.disabled = true;
 try {
-await put('/api/admin/config', {sandbox: enabled ? {backend:'auto', require_enforcement:true, acknowledge_unenforced:false} : {backend:'none', require_enforcement:false, acknowledge_unenforced:true}});
+await put('/api/admin/config', {sandbox: enabled ? {backend:'auto', require_enforcement:true, acknowledge_unenforced:false} : {backend:'none', require_enforcement:false, acknowledge_unenforced:true}, ...(!enabled && {confirm_isolation_loss:true})});
 done(enabled ? 'Automatic OS sandbox selected' : 'OS sandbox disabled');
 } catch(e) { t.checked = !enabled; throw e; }
 finally { t.disabled = false; }
 };
-C.ack = async t => {
-if (t.checked && !await confirmDo('Allow unconfined shell?', H`<p>Commands from MCP clients will run <b>without OS sandboxing</b>. Path policy cannot stop a shell command from reading other files.</p>`, 'I understand')) { t.checked = false; return; }
-try { await put('/api/admin/config', { sandbox: { acknowledge_unenforced: t.checked } }); done(); } catch (e) { t.checked = !t.checked; throw e; }
-};
-
-
-
 /* -- MCP tools */
 /* The server merges every enable/disable against its authoritative lists (POST /api/admin/policy/tools) and
  * returns the resulting catalog, which is rendered back verbatim. Changes are serialized through one queue so a
@@ -1128,11 +1129,12 @@ if (a.idempotentHint) c.push(badge('idempotent', 'info'));
 if (t.network || a.openWorldHint) c.push(badge('network', 'warn'));
 return c;
 };
-return Object.keys(groups).sort().map(g => H`<tr class="group-row" data-group="${g}"><td colspan="7"><span class="grow">${g} <span class="muted">· ${groups[g].filter(toolAdvertised).length}/${groups[g].length} advertised</span></span>
+return Object.keys(groups).sort().map(g => H`<tr class="group-row" data-group="${g}"><td colspan="3"><span class="grow">${g} <span class="muted">· ${groups[g].filter(toolAdvertised).length}/${groups[g].length} advertised</span></span>
 <span class="group-actions"><button type="button" class="sm ghost" data-act="tools-group" data-group="${g}" data-on="1">All on</button><button type="button" class="sm ghost" data-act="tools-group" data-group="${g}" data-on="0">All off</button></span></td></tr>${groups[g].map(t => H`<tr data-tool="${(t.name + ' ' + (t.title || '') + ' ' + g).toLowerCase()}" data-tool-name="${t.name}" data-tool-group="${g}">
 <td><input type="checkbox" data-change="tool-toggle" data-name="${t.name}"${chk(toolConfigured(t))} aria-label="Allow ${t.name} in tool policy"></td>
-<td><code>${t.name}</code>${t.title && t.title !== t.name ? H` <b>${t.title}</b>` : ''}<div class="small muted">${String(t.description || '').slice(0, 160)}</div></td>
-<td data-tool-exposure="${t.name}">${toolExposure(t)}</td><td><div class="chips">${ann(t)}</div></td><td><code class="small">${t.scope || ''}</code></td><td>${t.target || ''}</td><td>${t.approval && t.approval !== 'none' ? badge(t.approval, 'warn') : badge('none', 'off')}</td></tr>`)}`);
+<td><details><summary>${t.title || t.name}</summary><code>${t.name}</code><p>${t.description}</p><div class="chips">${ann(t)}</div>
+<small>Requires ${t.scope} · ${t.target} · Approval ${t.approval || 'none'}</small></details></td>
+<td data-tool-exposure="${t.name}">${toolExposure(t)}</td></tr>`)}`);
 }
 function toolSummary(T) {
 const profile = T[0]?.policy_profile;
@@ -1142,11 +1144,11 @@ views.tools = async v => {
 const tools = await get('/api/admin/tools');
 const T = tl.tools = arr(tools, 'tools');
 v.render(H`${head('MCP tools', raw(`<span data-tools-summary>${esc(toolSummary(T))}</span>`), H`<input type="search" placeholder="Filter tools" data-input="tool-filter" aria-label="Filter tools">`)}
-<div class="card"><p class="small muted">The gateway shows its current catalog. Clients can retain an earlier list until they refresh it. The scope column shows what each call requires. Client authorization and end-to-end execution are unverified here.</p>
+<div class="card"><p class="small muted">Expand a tool for permissions. Refresh your app’s tool list after changes. Client authorization and end-to-end execution are unverified.</p>
 <div class="row bulk-bar" data-testid="tools-bulk"><span class="small muted grow" data-tools-scope>Bulk actions apply to all ${T.length} tools.</span>
 <button type="button" class="sm" data-act="tools-bulk" data-on="1" data-testid="tools-select-all">Select all</button>
 <button type="button" class="sm" data-act="tools-bulk" data-on="0" data-testid="tools-deselect-all">Deselect all</button></div>
-${table(['Allowed', 'Tool', 'Gateway exposure', 'Annotations', 'Required scope', 'Target', 'Approval'], toolRows(T), 'No tools reported.')}</div>`);
+${table(['Allowed', 'Tool', 'Gateway exposure'], toolRows(T), 'No tools reported.')}</div>`);
 };
 const visibleToolNames = () => $$('tr[data-tool]').filter(r => !r.hidden).map(r => r.dataset.toolName);
 I['tool-filter'] = t => {
@@ -1198,25 +1200,20 @@ await toolChange({ all: on, names }, `${on ? 'Allowed' : 'Denied'} ${t.dataset.g
 /* -- Authentication */
 views.auth = async v => {
 const a = await get('/api/admin/auth');
-const tokens = arr(a.api_tokens), clients = arr(a.clients), grants = arr(a.grants), sessions = arr(a.sessions), events = arr(a.events), methods = arr(a.methods);
+const tokens = arr(a.api_tokens), clients = arr(a.clients), grants = arr(a.grants), sessions = arr(a.sessions), events = arr(a.events);
 const legacy = !!a.legacy_machine_token_mcp;
 const cName = id => (clients.find(c => c.client_id === id) || {}).client_name || id;
-v.render(H`${head('Authentication', 'Who can reach the MCP endpoint and the dashboard.', H`<button class="primary" data-act="create-token">Create API token</button>`)}
+v.render(H`${head('Connected apps', 'Review access and manage dashboard sign-in.', H`<button class="primary" data-act="create-token">Create API token</button>`)}
 ${legacy ? al('warning big', 'Legacy shared machine token is enabled for MCP', 'Its holders get full access with no per-client revocation. Migrate, then disable it.', H`<a class="btn sm" href="#legacy">Migration checklist</a>`) : ''}
 <div class="grid">
-${card('Methods', methods.length ? H`${methods.map(m => H`<div class="alert ${m.recommended ? 'ok' : m.discouraged || /legacy/i.test(m.id || m.name || '') ? 'warning' : 'info'}"><span><b>${m.title || m.name || m.id}</b>${m.description || m.summary || ''}</span>${m.enabled === undefined ? '' : okb(m.enabled, 'enabled', 'off')}</div>`)}` :
-H`${al('ok', 'OAuth 2.1 + PKCE (recommended)', 'Per-client, scoped, revocable grants for clients that support it.')}
-${al('info', 'API tokens', 'For bearer-only clients. Scoped, expiring, revocable.')}
-${al('warning', 'Legacy shared machine token (discouraged)', 'One secret for everything. Keep it for local recovery only.')}`)}
-${card('Summary', kv([['Dashboard password', okb(a.password_set, 'set', 'not set')], ['OAuth clients', a.oauth_clients ?? clients.length], ['Active grants', a.active_oauth_grants ?? grants.length], ['API tokens', a.api_tokens ?? tokens.length], ['Issuers', arr(a.issuers).length ? H`${a.issuers.map(u => H`<div><code>${u}</code></div>`)}` : null], ['Resource URIs', arr(a.resource_uris).length ? H`${a.resource_uris.map(u => H`<div><code>${u}</code></div>`)}` : null]]))}
 ${card('API tokens', table(['Name', 'Scopes', 'Created', 'Expires', 'Last used', 'State', ['', 'act']], tokens.map(t => {
 const dead = t.revoked_at || (t.expires_at && t.expires_at < now());
 return H`<tr><td><b>${t.name}</b><div class="small muted"><code>lbk_${t.id}_…</code> ${t.note || ''}</div></td><td><div class="chips">${String(t.scope || '').split(' ').filter(Boolean).map(s => badge(s))}</div></td><td>${time(t.created_at)}</td><td>${t.expires_at ? time(t.expires_at) : 'never'}</td><td>${time(t.last_used_at)}</td>
 <td>${t.revoked_at ? badge('revoked', 'off') : dead ? badge('expired', 'off') : badge('active', 'ok')}</td><td class="act">${dead ? '' : H`<button class="sm danger" data-act="revoke" data-kind="tokens" data-id="${t.id}" data-label="${t.name}">Revoke</button>`}</td></tr>`;
 }), 'No API tokens yet.'), 'c12')}
-${card('OAuth clients', table(['Name', 'Kind', 'Created', 'Last used', ['Grants', 'num'], 'State', ['', 'act']], clients.map(c => H`<tr><td><b>${c.client_name || c.client_id}</b><div class="small muted">${arr(c.redirect_uris).slice(0, 2).join(' · ')}</div></td><td>${c.kind}</td><td>${time(c.created_at)}</td><td>${time(c.last_used_at)}</td><td class="num">${c.active_grants ?? 0}</td>
+${card('Registered apps', table(['Name', 'Kind', 'Created', 'Last used', ['Grants', 'num'], 'State', ['', 'act']], clients.map(c => H`<tr><td><b>${c.client_name || c.client_id}</b><div class="small muted">${arr(c.redirect_uris).slice(0, 2).join(' · ')}</div></td><td>${c.kind}</td><td>${time(c.created_at)}</td><td>${time(c.last_used_at)}</td><td class="num">${c.active_grants ?? 0}</td>
 <td>${c.revoked_at ? badge('revoked', 'off') : badge('active', 'ok')}</td><td class="act">${c.revoked_at ? '' : H`<button class="sm danger" data-act="revoke" data-kind="clients" data-id="${c.client_id}" data-label="${c.client_name || c.client_id}">Revoke</button>`}</td></tr>`), 'No OAuth clients have connected yet.'), 'c12')}
-${card('OAuth grants', table(['Client', 'Scopes', 'Resource', 'Created', 'Expires', ['', 'act']], grants.map(g => H`<tr><td>${cName(g.client_id)}</td><td><div class="chips">${String(g.scope || '').split(' ').filter(Boolean).map(s => badge(s))}</div></td><td><code class="small">${g.resource || ''}</code></td><td>${time(g.created_at)}</td><td>${time(g.expires_at)}</td>
+${card('App permissions', table(['Client', 'Scopes', 'Resource', 'Created', 'Expires', ['', 'act']], grants.map(g => H`<tr><td>${cName(g.client_id)}</td><td><div class="chips">${String(g.scope || '').split(' ').filter(Boolean).map(s => badge(s))}</div></td><td><code class="small">${g.resource || ''}</code></td><td>${time(g.created_at)}</td><td>${time(g.expires_at)}</td>
 <td class="act"><button class="sm danger" data-act="revoke" data-kind="grants" data-id="${g.family_id}" data-label="grant for ${cName(g.client_id)}">Revoke</button></td></tr>`), 'No active grants.'), 'c12')}
 ${card('Dashboard sessions', H`${table(['Signed in', 'Last seen', 'Expires', 'IP', 'Browser'], sessions.map(s => H`<tr><td>${time(s.created_at)}</td><td>${time(s.last_seen_at)}</td><td>${time(s.expires_at)}</td><td>${s.ip}</td><td class="small muted">${String(s.user_agent || '').slice(0, 80)}</td></tr>`), 'No sessions.')}
 <div class="row end"><button class="danger" data-act="revoke-sessions">Sign out all sessions</button></div>`)}
@@ -1244,12 +1241,18 @@ ${fld('Repeat new password', 'f_new2', inp('new2', '', { type: 'password', req: 
 ${card('Recent auth events', table(['When', 'Event', 'Principal', 'IP'], events.slice(0, 50).map(e => H`<tr><td>${time(e.ts)}</td><td>${badge(e.event, /fail|revoked|locked/.test(e.event) ? 'warn' : '')}</td><td>${e.principal || ''}</td><td>${e.ip || ''}</td></tr>`), 'No events.'), 'c12')}
 </div>`);
 };
-const SCOPES = [['loopback:read', 'Read files, list directories, diagnostics'], ['loopback:write', 'Modify files in permitted locations'], ['loopback:exec', 'Run commands, jobs and terminals'], ['loopback:fleet', 'Route to nodes and SSH targets']];
+C['access-preset'] = t => {
+if (!t.value) return;
+$$('input[name^="scope:"]',t.form).forEach((el,i)=>{el.checked=i<Number(t.value);});
+};
+C['access-custom'] = t => { $('#access-preset',t.form).value=''; };
+const SCOPES = [['loopback:read', 'Read files, list directories, diagnostics'], ['loopback:write', 'Modify files in permitted locations'], ['loopback:exec', 'Run commands, jobs and terminals'], ['loopback:fleet', 'Use remote machines']];
 A['create-token'] = async () => {
 const o = await modal({
 title: 'Create API token', ok: 'Create token', danger: false,
 body: H`${fld('Name', 'tk_name', inp('name', '', { id: 'tk_name', req: true, ph: 'e.g. perplexity-desktop' }))}
-<div class="field"><span class="label">Scopes</span>${SCOPES.map(([s, d], i) => H`<label class="check"><input type="checkbox" name="scope:${s}"${chk(i === 0)}> <span><code>${s}</code><small>${d}</small></span></label>`)}</div>
+<label>Access<select id="access-preset" data-change="access-preset"><option value="1">View only</option><option value="2">Edit files</option><option value="3">Local development</option><option value="4">All MCP permissions</option><option value="">Custom</option></select></label>
+${SCOPES.map(([s,d],i)=>H`<label class="check"><input type="checkbox" data-change="access-custom" name="scope:${s}"${chk(i===0)}><span>${d}</span></label>`)}
 ${fld('Expires', 'tk_ttl', raw(`<select id="tk_ttl" name="ttl"><option value="604800">in 7 days</option><option value="2592000" selected>in 30 days</option><option value="7776000">in 90 days</option><option value="31536000">in 1 year</option><option value="">never</option></select>`))}
 ${fld('Note', 'tk_note', inp('note', '', { id: 'tk_note', ph: 'optional' }))}`,
 });
@@ -1641,8 +1644,6 @@ v.render(H`${head('Security', 'Controls, events, usage value, command rules and 
 <form data-form="security" class="grid"><div class="c12">${errBox}</div>
 ${card('Hard-deny command patterns', H`<p class="small muted">Python regexes, one per line. Always refused, in every profile.</p>${ta('deny_command_patterns', policy.deny_command_patterns, 'Hard-deny patterns')}<div class="small" data-regex-out="deny_command_patterns"></div>`)}
 ${card('Approval patterns', H`<p class="small muted">Matching commands wait for a dashboard approval.</p>${ta('require_approval_patterns', policy.require_approval_patterns, 'Approval patterns')}<div class="small" data-regex-out="require_approval_patterns"></div>`)}
-${card('Allowed tools', H`<p class="small muted"><code>*</code> or one tool name per line.</p>${ta('allowed_tools', policy.allowed_tools, 'Allowed tools')}`, 'c4')}
-${card('Denied tools', H`<p class="small muted">Always wins over allowed.</p>${ta('denied_tools', policy.denied_tools, 'Denied tools')}`, 'c4')}
 ${card('Approvals & sandbox', H`${fld('Approval lifetime (seconds)', 'f_approval_ttl_seconds', inp('approval_ttl_seconds', policy.approval_ttl_seconds, { type: 'number', extra: 'min="30" max="86400"' }))}
 <label class="check"><input type="checkbox" name="sandbox_required"${chk(policy.sandbox_required)}> <span>Require an OS sandbox for restricted shell<small>Custom profile only; built-in profiles set this themselves.</small></span></label>`, 'c4')}
 <div class="c12 row end"><button type="button" data-act="refresh">Discard</button><button type="submit" class="primary">Save security policy</button></div></form>
@@ -1704,7 +1705,7 @@ out.innerHTML = bad.length ? String(H`<span class="badge warn">${bad.length} pat
 t.classList.toggle('invalid', bad.length > 0);
 };
 F.security = async (f, o) => {
-await put('/api/admin/policy', { deny_command_patterns: lines(o.deny_command_patterns), require_approval_patterns: lines(o.require_approval_patterns), allowed_tools: lines(o.allowed_tools), denied_tools: lines(o.denied_tools), approval_ttl_seconds: o.approval_ttl_seconds, sandbox_required: o.sandbox_required });
+await put('/api/admin/policy', { deny_command_patterns: lines(o.deny_command_patterns), require_approval_patterns: lines(o.require_approval_patterns), approval_ttl_seconds: o.approval_ttl_seconds, sandbox_required: o.sandbox_required });
 done('Security policy saved');
 };
 A.rollback = async () => {
@@ -1768,7 +1769,7 @@ C.theme = t => { if (t.value === 'auto') localStorage.removeItem('lb-theme'); el
 
 
 const wz = { step: 0 };
-const WSTEPS = ['Name this machine', 'Choose ingress', 'Review filesystem', 'Connect a client', 'Done'];
+const WSTEPS = ['Name this machine', 'Choose remote access', 'Review folders', 'Connect a client', 'Done'];
 views.welcome = async v => {
 const step = Math.max(0, Math.min(4, Number(v.params.get('step') || wz.step) || 0)); wz.step = step;
 const nav = H`<ol class="steps">${WSTEPS.map((s, i) => H`<li class="${i === step ? 'cur' : i < step ? 'done' : ''}"${i === step ? raw(' aria-current="step"') : ''}>${i + 1}. ${s}</li>`)}</ol>`;
@@ -1790,8 +1791,8 @@ body = H`<form data-form="wiz-ingress">${errBox}<p class="muted">How should MCP 
 <div class="row end">${back}<button type="submit" class="primary">Continue</button></div></form>`;
 } else if (step === 2) {
 const perm = await get('/api/admin/permissions?target=local');
-body = H`<p class="muted">MCP clients can only reach these locations. Everything else is denied.</p>${permsHtml(perm, perm.sandbox)}
-<div class="row end">${back}<a class="btn" href="#/filesystem">Edit filesystem roots</a><a class="btn primary" href="#/welcome?step=3">Looks good</a></div>`;
+body = H`<p class="muted">These folders limit file tools. Check system isolation separately for commands.</p>${permsHtml(perm, perm.sandbox)}
+<div class="row end">${back}<a class="btn" href="#/filesystem">Edit accessible folders</a><a class="btn primary" href="#/welcome?step=3">Looks good</a></div>`;
 } else if (step === 3) {
 const a = await soft('/api/admin/auth') || {};
 body = H`<div class="grid"><div class="card flat c6"><h2>OAuth client (recommended)</h2><p class="muted">Add this MCP URL in an OAuth-capable client; it opens a consent page here.</p>
@@ -1799,7 +1800,7 @@ ${arr(a.resource_uris).length ? H`${a.resource_uris.map(u => H`<div class="secre
 <div class="card flat c6"><h2>API token</h2><p class="muted">For bearer-only clients and scripts. Scoped and revocable; shown once.</p><button class="primary" data-act="create-token">Create API token</button></div></div>
 <div class="row end">${back}<a class="btn primary" href="#/welcome?step=4">Continue</a></div>`;
 } else {
-body = H`${al('ok', 'Setup complete', 'Your machine is ready. Everything here can be changed later.')}
+body = H`${al('ok', 'Setup complete', 'Review the connection status before adding your client.')}
 <div class="row"><a class="btn primary" href="#/">Overview</a><a class="btn" href="#/topology">Topology</a><a class="btn" href="#/fleet">Add machines</a><a class="btn" href="#/security">Security</a></div>`;
 }
 v.render(H`${head('Welcome to Loopback', 'A few steps to make this machine useful and safe.')}${nav}<div class="card">${body}</div>`);

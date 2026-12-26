@@ -6,7 +6,7 @@ const vm = require('node:vm');
 const test = require('node:test');
 const source = fs.readFileSync(path.join(__dirname, '../runtime/static/app.js'), 'utf8');
 const start = source.indexOf("C['sandbox-enforcement'] =");
-const end = source.indexOf('\nC.ack =', start);
+const end = source.indexOf('/* -- MCP tools */', start);
 assert.ok(start >= 0 && end > start);
 function harness(answer) {
   const writes = [], confirms = [], messages = [];
@@ -18,7 +18,7 @@ function harness(answer) {
 test('disable requires explicit typed confirmation and preserves other policy settings', async () => {
   const h=harness(true); await h.handler({checked:false,disabled:false});
   assert.equal(h.confirms[0].typed,'DISABLE SANDBOX');
-  assert.deepEqual(h.writes,[{url:'/api/admin/config',body:{sandbox:{backend:'none',require_enforcement:false,acknowledge_unenforced:true}}}]);
+  assert.deepEqual(h.writes,[{url:'/api/admin/config',body:{confirm_isolation_loss:true,sandbox:{backend:'none',require_enforcement:false,acknowledge_unenforced:true}}}]);
 });
 test('cancel does not modify the backend', async () => {
   const h=harness(null); const t={checked:false,disabled:false}; await h.handler(t);

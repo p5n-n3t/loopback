@@ -400,6 +400,8 @@ class SandboxManager:
     def status(self) -> dict[str, Any]:
         st = self.backend.status()
         out = st.as_dict()
+        if self.requested == "none":
+            out["reason"] = "System isolation was turned off. Folder rules only restrict file tools."
         out["requested"] = self.requested
         out["require_enforcement"] = self.require_enforcement
         out["acknowledge_unenforced"] = self.acknowledge_unenforced

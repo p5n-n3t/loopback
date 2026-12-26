@@ -24,7 +24,7 @@ sys.path.insert(0, str(ROOT / "runtime"))
 sys.path.insert(0, str(_BROWSER_DIR))
 from bootstrap import build_context  # noqa: E402
 
-from controls import ready, run_checks  # noqa: E402
+from controls import navigate, ready, run_checks  # noqa: E402
 
 ROUTE_MODULE_MAP: dict[str, str] = {
     "security": "security_checks", "backup": "security_checks", "updates": "security_checks",
@@ -109,7 +109,7 @@ def main():
                     assert page.locator("html").get_attribute("data-theme") != start
                     page.locator("#themeToggle").click()
                     assert page.locator("html").get_attribute("data-theme") == start
-                    page.locator('#nav [data-route="settings"]').click()
+                    navigate(page, 'settings')
                     ready(page, "settings")
                     page.get_by_test_id("brand").click()
                     ready(page, "")
@@ -119,8 +119,7 @@ def main():
                         assert set(scoped) <= {r or "overview" for r in routes}, scoped
                     test_routes = [r for r in routes if not scoped or (r or "overview") in scoped]
                     for route in test_routes:
-                        nav_item = page.locator(f'#nav a[data-route="{route}"]')
-                        nav_item.click()
+                        navigate(page, route)
                         page.locator(f'#nav a[data-route="{route}"][aria-current="page"]').wait_for()
                         page.locator("#main .skeleton").wait_for(state="detached", timeout=20000)
                         bad = page.locator("#main").get_by_text("Something went wrong", exact=True).count()
@@ -154,7 +153,7 @@ def main():
                                 assert toggle.get_attribute("aria-expanded") == "false"
                             for route in routes:
                                 toggle.click()
-                                page.locator(f'#nav [data-route="{route}"]').click()
+                                navigate(page, route)
                                 ready(page, route)
                                 assert toggle.get_attribute("aria-expanded") == "false"
                                 overflow = page.evaluate("document.documentElement.scrollWidth > innerWidth + 2")

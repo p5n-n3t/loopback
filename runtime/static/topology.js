@@ -5,7 +5,7 @@ const LAYER_NAME = ['Clients', 'Ingress', 'Gateway', 'Machines', 'Services'];
 const NW = 250, NH = 78, GW = 270, GH = 90, HG = 34, VG = 118, LM = 96, TM = 30;
 const TRANSPORT = { ssh: 'SSH', https: 'HTTPS', http: 'HTTP', mcp: 'MCP', 'cloudflare-tunnel': 'Cloudflare Tunnel', tailscale: 'Tailscale', 'tailscale-serve': 'Tailscale', 'tailscale-funnel': 'Tailscale Funnel' };
 const BAD = new Set(['unreachable', 'auth_failed', 'error']);
-const T = { data: null, lay: null, sel: null, filter: 'all', legend: false, table: false, secEvents: [], secControls: [], vb: null, refreshedAt: null, svg: null, key: null };
+const T = { data: null, lay: null, sel: null, filter: 'all', legend: false, table: typeof matchMedia !== 'undefined' && matchMedia('(max-width: 768px)').matches, secEvents: [], secControls: [], vb: null, refreshedAt: null, svg: null, key: null };
 let LB = null;
 const trunc = (s, n) => { s = String(s ?? ''); return s.length > n ? s.slice(0, n - 1) + '…' : s; };
 const markerFor = s => s === 'healthy' ? 'healthy' : s === 'degraded' ? 'degraded' : BAD.has(s) ? 'bad' : 'off';
@@ -326,7 +326,7 @@ const el = document.getElementById('topoTbl'); if (!el || !T.data) return;
 const H = LB.H, ns = T.data.nodes.filter(n => T.filter === 'all' || nodeStatus(n, T.data) === T.filter);
 el.innerHTML = String(LB.table(['Node', 'Type', 'Status', 'Security', ['', 'act']], ns.map(n => {
 const st = nodeStatus(n, T.data), ev = nodeEvs(n).length, ct = nodeCtrls(n).length;
-return H`<tr><td><b>${n.display_name || n.label}</b></td><td>${n.type}</td><td>${LB.st(st)}</td><td class="small">${ct ? LB.badge(ct + ' paused', 'bad') + ' ' : ''}${ev ? ev + ' evt' : '—'}</td><td class="act"><button class="sm" data-act="topo-node" data-id="${n.id}">Inspect</button></td></tr>`;
+return H`<tr><td><b>${n.display_name || n.label}</b></td><td>${n.id.startsWith('candidate:') ? H`Discovered · ${H`<a href="#/services">Connect device</a>`}` : n.type}</td><td>${LB.st(st)}</td><td class="small">${ct ? LB.badge(ct + ' paused', 'bad') : ''}${ev ? ev + ' evt' : '—'}</td><td class="act"><button class="sm" data-act="topo-node" data-id="${n.id}">Inspect</button></td></tr>`;
 }), 'No nodes match this filter.'));
 }
 async function load(quiet) {
@@ -339,7 +339,7 @@ function setData(d) {
 d = d || {}; d.nodes = LB.arr(d.nodes); d.edges = LB.arr(d.edges);
 const stale = Number(d.stale_after_seconds) || 0;
 if (stale) d.edges.forEach(e => { if (e.checked_at && e.status && e.status !== 'untested' && Date.now() / 1000 - e.checked_at > stale) e.status = 'stale'; });
-T.data = d; draw(); renderTable(); stampBar();
+T.data = d; if (T.table) renderTable(); else draw(); stampBar();
 if (LB.panel.isOpen() && T.sel) { const [k, id] = [T.sel.slice(0, 1), T.sel.slice(2)]; k === 'n' ? openNode(id) : openEdge(id); }
 }
 function stampBar() {
@@ -350,12 +350,12 @@ LB.stamp();
 async function mount(v, lb) {
 LB = lb; T.vb = null; T.sel = null; T.key = null; register();
 const H = LB.H, statuses = (T.data && T.data.legend && T.data.legend.statuses) || LB.STATUS;
-v.render(H`${LB.head('Topology', 'How clients reach this gateway, managed machines, and discovered candidates. Candidate links represent inventory visibility, not verified connections.')}
+v.render(H`${LB.head('Topology', 'Discovered devices require verification before you can manage them.')}
     <div class="topo-wrap"><div class="topo-bar" role="toolbar" aria-label="Topology controls">
       <button class="primary sm" data-act="topo-refresh">Refresh all</button><span class="small muted" id="topoStamp" aria-live="polite"></span><span class="spacer"></span>
       <label class="small muted" for="topoFilter">Status</label><select id="topoFilter" data-change="topo-filter">${['all', ...LB.STATUS].map(s => H`<option value="${s}"${s === T.filter ? LB.raw(' selected') : ''}>${s === 'all' ? 'All' : LB.STATUS_LABEL[s] || s}</option>`)}</select>
       <button class="sm" data-act="topo-fit" title="Fit to view">Fit</button><button class="sm" data-act="topo-zoom" data-f="0.8" aria-label="Zoom in">+</button><button class="sm" data-act="topo-zoom" data-f="1.25" aria-label="Zoom out">−</button>
-      <button class="sm" data-act="topo-table" aria-pressed="${String(T.table)}">Table</button><button class="sm" data-act="topo-legend" aria-pressed="${String(T.legend)}">Legend</button></div>
+      <button class="sm" data-act="topo-table" aria-pressed="${String(T.table)}">${T.table?'Show map':'Show list'}</button><button class="sm" data-act="topo-legend" aria-pressed="${String(T.legend)}">Legend</button></div>
       <svg class="topo-svg" id="topoSvg" xmlns="http://www.w3.org/2000/svg" role="group" aria-label="Topology diagram" preserveAspectRatio="xMidYMid meet"${T.table ? LB.raw(' hidden') : ''}></svg>
       <div class="topo-tbl" id="topoTbl"${T.table ? '' : LB.raw(' hidden')}></div>
       <div class="topo-legend" id="topoLegend"${T.legend ? '' : LB.raw(' hidden')}>${statuses.map(s => H`<span class="st">${LB.dot(s)}${LB.STATUS_LABEL[s] || s}${s === 'untested' ? ' (never probed)' : s === 'stale' ? ' (old probe)' : ''}</span>`)}
@@ -364,7 +364,7 @@ v.render(H`${LB.head('Topology', 'How clients reach this gateway, managed machin
 T.svg = document.getElementById('topoSvg');
 bindPanZoom(T.svg);
 await load(false);
-v.poll(5000, q => v.alive() ? load(q) : null);
+v.poll(15000, q => v.alive() ? load(q) : null);
 }
 let registered = false;
 function register() {
@@ -377,7 +377,7 @@ finally { if (t.isConnected) t.textContent = old; }
 };
 A['topo-fit'] = () => fit();
 A['topo-zoom'] = t => zoom(Number(t.dataset.f));
-A['topo-table'] = t => { T.table = !T.table; t.setAttribute('aria-pressed', String(T.table)); document.getElementById('topoTbl').hidden = !T.table; T.svg.toggleAttribute('hidden', T.table); if (T.table) renderTable(); else draw(); };
+A['topo-table'] = t => { T.table = !T.table; t.textContent=T.table?'Show map':'Show list'; t.setAttribute('aria-pressed', String(T.table)); document.getElementById('topoTbl').hidden = !T.table; T.svg.toggleAttribute('hidden', T.table); if (T.table) renderTable(); else draw(); };
 A['topo-legend'] = t => { T.legend = !T.legend; t.setAttribute('aria-pressed', String(T.legend)); document.getElementById('topoLegend').hidden = !T.legend; };
 A['topo-node'] = t => openNode(t.dataset.id);
 A['topo-edge'] = t => openEdge(t.dataset.id);

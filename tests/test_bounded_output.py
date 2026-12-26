@@ -6,6 +6,7 @@ within the bounds being verified.
 """
 from __future__ import annotations
 
+import os
 import sys
 import time
 import unittest
@@ -31,6 +32,22 @@ def _run(cmd_args: list[str], *, timeout: float = 10.0, limit: int = 1024 * 1024
 
 
 class TestNormalExecution(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux high descriptor fixture")
+    def test_high_pipe_descriptor(self):
+        import fcntl
+        import resource
+        import threading
+        import time
+
+        from bounded_output import _drain_posix
+        if resource.getrlimit(resource.RLIMIT_NOFILE)[0] <= 1025:
+            self.skipTest("low descriptor limit")
+        r, w = os.pipe()
+        with os.fdopen(r, "rb") as reader, os.fdopen(w, "wb") as writer:
+            fd = fcntl.fcntl(reader, fcntl.F_DUPFD_CLOEXEC, 1024)
+            writer.write(b"ready")
+        self.assertEqual(_drain_posix(os.fdopen(fd, "rb"), 50, threading.Event(), time.monotonic() + 2), (b"ready", False))
+
     def test_stdout_captured(self):
         result = _run([PY, "-c", "print('hello')"])
         self.assertEqual(result.returncode, 0)

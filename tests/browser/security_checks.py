@@ -1,7 +1,7 @@
 """Behavior checks for Chromium on disposable gateway state only."""
 from __future__ import annotations
 import json
-from controls import api, change, cancel, ready
+from controls import navigate, api, change, cancel, ready
 
 
 def check_security(page, passed):
@@ -126,9 +126,9 @@ def check_security(page, passed):
     passed("regex", "require_approval_patterns")
 
     # Round-trip via settings to verify persistence
-    page.locator("#nav [data-route='settings']").click()
+    navigate(page, 'settings')
     ready(page, "settings")
-    page.locator("#nav [data-route='security']").click()
+    navigate(page, 'security')
     ready(page, "security")
     assert "rm -rf /" in page.locator("#deny_command_patterns").input_value()
     assert "sudo .*" in page.locator("#require_approval_patterns").input_value()
@@ -141,9 +141,9 @@ def check_security(page, passed):
     assert r2["policy"].get("require_approval_patterns") == approval_orig
 
     # Verify restoration via settings readback
-    page.locator("#nav [data-route='settings']").click()
+    navigate(page, 'settings')
     ready(page, "settings")
-    page.locator("#nav [data-route='security']").click()
+    navigate(page, 'security')
     ready(page, "security")
     assert page.locator("#deny_command_patterns").input_value() == "\n".join(deny_orig)
 
@@ -168,7 +168,7 @@ def check_backup(page, passed):
     ready(page, "backup")
 
     # Set canary display_name via settings so restore is detectable
-    page.locator("#nav [data-route='settings']").click()
+    navigate(page, 'settings')
     ready(page, "settings")
     name_field = page.locator("#f_display_name")
     name_field.wait_for(state="visible")
@@ -177,7 +177,7 @@ def check_backup(page, passed):
     change(page, "config", lambda: page.locator("form[data-form='settings'] button[type='submit']").click(), method="PUT")
 
     # Create backup (captures canary state)
-    page.locator("#nav [data-route='backup']").click()
+    navigate(page, 'backup')
     ready(page, "backup")
     r = change(page, "backups", lambda: page.locator("button[data-act='backup-create']").click())
     created_name = r["name"]
@@ -189,12 +189,12 @@ def check_backup(page, passed):
     passed("backup-create")
 
     # Mutate display_name so restore is detectable
-    page.locator("#nav [data-route='settings']").click()
+    navigate(page, 'settings')
     ready(page, "settings")
     page.locator("#f_display_name").fill("PostBackupName")
     change(page, "config", lambda: page.locator("form[data-form='settings'] button[type='submit']").click(), method="PUT")
 
-    page.locator("#nav [data-route='backup']").click()
+    navigate(page, 'backup')
     ready(page, "backup")
 
     restore_btn = page.locator(f"tr:has(code:text-is('{created_name}'))").locator("button[data-act='backup-restore']")
@@ -220,7 +220,7 @@ def check_backup(page, passed):
     page.wait_for_timeout(1500)
 
     # Verify restoration via settings readback: display_name must be canary
-    page.locator("#nav [data-route='settings']").click()
+    navigate(page, 'settings')
     ready(page, "settings")
     name_after = page.locator("#f_display_name").input_value()
     assert name_after == "BackupCanary", f"backup restore failed: got {name_after!r}"
@@ -230,7 +230,7 @@ def check_backup(page, passed):
     change(page, "config", lambda: page.locator("form[data-form='settings'] button[type='submit']").click(), method="PUT")
 
     # Rollback dialog cancel
-    page.locator("#nav [data-route='backup']").click()
+    navigate(page, 'backup')
     ready(page, "backup")
     page.locator("button[data-act='rollback']").click()
     cancel(page, "Roll back configuration")
@@ -247,7 +247,7 @@ def check_updates(page, passed):
     interval_orig = maint0.get("update_check_interval_hours", 24)
 
     # Set canary display_name for readback verification
-    page.locator("#nav [data-route='settings']").click()
+    navigate(page, 'settings')
     ready(page, "settings")
     name_field = page.locator("#f_display_name")
     name_field.wait_for(state="visible")
@@ -255,7 +255,7 @@ def check_updates(page, passed):
     name_field.fill("UpdateTestNode")
     change(page, "config", lambda: page.locator("form[data-form='settings'] button[type='submit']").click(), method="PUT")
 
-    page.locator("#nav [data-route='updates']").click()
+    navigate(page, 'updates')
     ready(page, "updates")
 
     # Set channel to off, interval to 0
@@ -267,10 +267,10 @@ def check_updates(page, passed):
     assert (r["config"].get("maintenance") or {}).get("update_channel") == "off"
 
     # Round-trip: settings shows canary, updates shows channel=off
-    page.locator("#nav [data-route='settings']").click()
+    navigate(page, 'settings')
     ready(page, "settings")
     assert page.locator("#f_display_name").input_value() == "UpdateTestNode"
-    page.locator("#nav [data-route='updates']").click()
+    navigate(page, 'updates')
     ready(page, "updates")
     assert page.locator("#f_update_channel").input_value() == "off"
 
@@ -295,12 +295,12 @@ def check_updates(page, passed):
     passed("updates")
 
     # Restore display_name
-    page.locator("#nav [data-route='settings']").click()
+    navigate(page, 'settings')
     ready(page, "settings")
     page.locator("#f_display_name").fill(orig_display)
     change(page, "config", lambda: page.locator("form[data-form='settings'] button[type='submit']").click(), method="PUT")
 
     # Final verification
-    page.locator("#nav [data-route='updates']").click()
+    navigate(page, 'updates')
     ready(page, "updates")
     assert page.locator("#f_update_channel").input_value() == channel_orig

@@ -22,6 +22,24 @@ class DashboardTests(unittest.TestCase):
     def setUp(self):
         self.c.cookies.clear()
 
+    def test_isolation_loss_requires_confirmation_and_cannot_be_restored_silently(self):
+        self.c.post("/admin/login", data={"credential": self.server.AUTH.machine_token})
+        headers = {"X-Loopback-CSRF": self.c.get("/api/admin/session").json()["csrf"]}
+        url = "/api/admin/config"
+        before = self.c.get(url).json()["sandbox"]
+        for patch in ({"backend": "none"}, {"require_enforcement": False}, {"acknowledge_unenforced": True},
+                      {"require_enforcement": 0}, []):
+            self.assertEqual(self.c.put(url, headers=headers, json={"sandbox": patch}).status_code, 400)
+        self.assertEqual(self.c.get(url).json()["sandbox"], before)
+        disabled = {"backend": "none", "require_enforcement": False, "acknowledge_unenforced": True}
+        result = self.c.put(url, headers=headers, json={"sandbox": disabled, "confirm_isolation_loss": True})
+        self.assertEqual(result.status_code, 200)
+        self.assertNotIn("confirm_isolation_loss", self.server.CTX.config.data)
+        self.assertFalse(self.server.CTX.sandbox.enforced())
+        self.assertEqual(self.c.put(url, headers=headers, json={"sandbox": before}).status_code, 200)
+        self.assertEqual(self.c.post(url + "/rollback", headers=headers, json={}).status_code, 400)
+        self.assertEqual(self.c.get(url).json()["sandbox"], before)
+
     def test_shell_requires_session(self):
         r = self.c.get("/admin", follow_redirects=False)
         self.assertEqual(r.status_code, 303)
@@ -38,7 +56,7 @@ class DashboardTests(unittest.TestCase):
         self.assertNotIn("<script>", r.text)
         self.assertNotIn("onclick=", r.text)
         self.assertNotIn(self.server.AUTH.machine_token, r.text)
-        for needle in ("Recent MCP activity", "Persistent terminals", "Nodes", "Topology", "Filesystem", "Tailscale", "Public tunnels"):
+        for needle in ("Connections", "Tools", "Security", "System isolation", "Accessible folders", "Activity", "Settings"):
             self.assertIn(needle, r.text)
         self.c.get("/admin/logout")
 

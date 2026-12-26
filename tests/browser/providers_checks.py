@@ -180,12 +180,13 @@ def check_welcome(page, passed):
     page.wait_for_url(re.compile(r"welcome.*step=3"), timeout=5000)
     ready(page, "welcome")
 
-    # step 3: connect client — verify MCP section present, advance
+    # Hash changes can arrive before the previous render is replaced.
+    page.locator('a[href="#/welcome?step=4"]').wait_for()
     main_text = page.locator("#main").inner_text()
     assert any(tok in main_text for tok in ("OAuth", "API token", "MCP", "ingress"))
     page.locator('a[href="#/welcome?step=4"]').click()
     page.wait_for_url(re.compile(r"welcome.*step=4"), timeout=5000)
     ready(page, "welcome")
 
-    # step 4: completion screen
+    page.get_by_text("Setup complete", exact=True).wait_for()
     assert "Setup complete" in page.locator("#main").inner_text()

@@ -822,6 +822,8 @@ class AuthStore:
         scope_set = normalize_scopes(list(scopes))
         if not scope_set:
             raise AuthError("invalid_scope", "at least one scope is required")
+        if "loopback:admin" in scope_set:
+            raise AuthError("invalid_scope", "loopback:admin cannot be granted to API tokens; use the dashboard")
         tid = secrets.token_urlsafe(6).replace("-", "a").replace("_", "b")
         secret = secrets.token_urlsafe(32)
         value = f"lbk_{tid}_{secret}"

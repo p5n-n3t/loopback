@@ -190,6 +190,15 @@ def routes(ctx: AppContext) -> list[Route]:
         body.pop("schema_version", None)
         body.pop("version", None)
         before = dict(ctx.config.data)
+        confirmed = body.pop("confirm_isolation_loss", False)
+        if "sandbox" in body:
+            sb = body["sandbox"]
+            if not isinstance(sb, dict):
+                return bad_request("Invalid isolation settings")
+            if (sb.get("backend") == "none" or sb.get("require_enforcement") is False
+                    or sb.get("acknowledge_unenforced") is True) and confirmed is not True:
+                ctx.audit.record("sandbox.relax", "denied", target="dashboard")
+                return bad_request("Confirm loss of system isolation in Security before continuing")
         try:
             data = ctx.config.save(body, actor="dashboard")
         except ValueError as exc:
@@ -198,6 +207,8 @@ def routes(ctx: AppContext) -> list[Route]:
         notes: list[str] = []
         if "sandbox" in body:
             rebuild_sandbox(ctx)
+            ctx.audit.record("sandbox.change", "ok", target="dashboard",
+                             detail={"active": ctx.sandbox.enforced(), "confirmed": confirmed is True})
         if "shell" in body and ctx.jobs:
             ctx.jobs.shell = ctx.config.effective_shell()
             ctx.terminals.shell = ctx.jobs.shell
@@ -220,7 +231,7 @@ def routes(ctx: AppContext) -> list[Route]:
 
     async def config_rollback(request: Request) -> Response:
         try:
-            ctx.config.rollback()
+            ctx.config.rollback(preserve_isolation=True)
         except (FileNotFoundError, ValueError) as exc:
             return bad_request(str(exc))
         ctx.refresh_auth_urls()

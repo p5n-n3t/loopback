@@ -106,7 +106,19 @@ def unauthorized(ctx: AppContext, request: Request, *, error: str | None = None,
 
 
 def forbidden_scope(ctx: AppContext, request: Request, required: str, description: str) -> JSONResponse:
-    return JSONResponse({"error": "insufficient_scope", "error_description": description, "scope": required}, status_code=403,
+    scope_label = SCOPES.get(required, required)
+    body = {
+        "error": "insufficient_scope",
+        "error_description": description,
+        "scope": required,
+        "scope_description": scope_label,
+        "scope_hint": (
+            f"To perform this action your token must include the '{required}' scope. "
+            f"Create a new API token with this scope from the dashboard, or reauthorize "
+            f"your OAuth client to request '{required}'."
+        ),
+    }
+    return JSONResponse(body, status_code=403,
                         headers={"WWW-Authenticate": www_authenticate(ctx, request, error="insufficient_scope", scope=required, description=description), **NO_STORE})
 
 
@@ -136,7 +148,7 @@ button:hover{filter:brightness(1.12)}button:focus-visible{outline:none;box-shado
 button.secondary{background:transparent;color:var(--muted);border-color:var(--line);margin-top:10px}
 .err{padding:10px 12px;border:1px solid var(--bad);background:var(--bad-soft);border-radius:10px;color:var(--bad);margin:12px 0;font-weight:500}
 .meta{display:grid;grid-template-columns:96px 1fr;gap:6px 12px;padding:12px 14px;border:1px solid var(--line);border-radius:12px;font-size:13px;margin:14px 0;background:var(--bg2)}
-.meta b{color:var(--muted);font-weight:600}.meta span{overflow-wrap:anywhere}ul.scopes{margin:0;padding:0 0 0 18px;font-size:13px;color:var(--muted)}ul.scopes code{color:var(--text)}
+.meta b{color:var(--muted);font-weight:600}.meta span{overflow-wrap:anywhere}ul.scopes{margin:0;padding:0 0 0 18px;font-size:13px;color:var(--muted)}ul.scopes code{color:var(--text)}.scope-id{font-size:11.5px;color:var(--muted);margin-left:3px}
 .small{font-size:12px;color:var(--muted);margin-top:18px;overflow-wrap:anywhere}code{font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:12.5px}a{color:var(--info)}
 @media(max-width:480px){body{padding:12px;align-items:start}.card{padding:24px 18px 20px;border-radius:16px}.brand .ctx{display:none}}
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
@@ -194,7 +206,11 @@ def render_enroll(error: str = "") -> str:
 def render_consent(*, client_name: str, redirect_uri: str, scopes: list[str], host: str, request_id: str, csrf: str,
                    need_credential: bool, error: str = "") -> str:
     err = f'<div class="err">{html.escape(error)}</div>' if error else ""
-    scope_items = "".join(f"<li><code>{html.escape(s)}</code> — {html.escape(SCOPES.get(s, ''))}</li>" for s in scopes)
+    scope_items = "".join(
+        f"<li>{html.escape(SCOPES.get(s, s))}"
+        f"<span class=\"scope-id\">(<code>{html.escape(s)}</code>)</span></li>"
+        for s in scopes
+    )
     cred = ("" if not need_credential else
             '<label for="username">Dashboard username (for password sign-in)</label><input id="username" name="username" autocomplete="username"><label for="credential">Connector setup key, dashboard password, or machine token</label><input id="credential" type="password" name="credential" autocomplete="current-password" required>')
     return _page("Loopback · Authorize", f"""{_brand("Authorization")}<h1>Authorize {html.escape(client_name)}</h1>
